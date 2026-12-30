@@ -88,6 +88,7 @@ PHDR_NAMES = {
 }
 
 PT_TLS = 7
+PT_GNU_EH_FRAME = 0x6474E550
 PT_SCE_VERSION = 0x6FFFFF01
 
 
@@ -197,6 +198,9 @@ def place_segments(data, headers, records):
         if flags & RECORD_HAS_SEGMENT and target < len(headers) and target not in placed and headers[target]["size"] == size:
             headers[target]["source"] = segment
             placed.add(target)
+    for header in headers:
+        if header["type"] == PT_GNU_EH_FRAME and header["vaddr"] == 0 and header["index"] not in placed:
+            header.update(type=PT_NULL, flags=0, offset=0, vaddr=0, size=0, memory=0, align=0, source=0)
     recorded = [header for header in headers if header["index"] in placed and header["vaddr"] == 0 and header["type"] != PT_LOAD]
     for header in headers:
         if header["type"] != PT_INTERP or header["vaddr"] != 0 or not header["size"] or header["index"] in placed:

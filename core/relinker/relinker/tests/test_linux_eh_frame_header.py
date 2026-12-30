@@ -117,11 +117,43 @@ def duplicate_headers(relinker, directory):
         assert not (case / "app0" / "prx" / "consumer.prx.guest.prx").exists(), ("guest-" + name, "module written with two PT_GNU_EH_FRAME segments")
 
 
+def omitted_header(relinker, directory):
+    omitted = b"\x01\xff\xff\xff"
+    for strict in ([], ["unused-filter=2"]):
+        for place, address in (("mapped", 0x800), ("unmapped", 0)):
+            for label, data, accepted in (("omitted", omitted, True), ("frame", b"\x01\x00\xff\xff", False),
+                                          ("count", b"\x01\xff\x03\xff", False), ("table", b"\x01\xff\xff\x00", False),
+                                          ("version", b"\x02\xff\xff\xff", False), ("short", omitted, False)):
+                image = fixture(7)
+                struct.pack_into("<Q", image, 24, 0x100)
+                image[0x4100:0x4106] = image[0x4000:0x4006]
+                struct.pack_into("<qQqQ", image, 0x4670, 4, 0x6A0, 0, 0)
+                struct.pack_into("<QQ", image, 120 + 32, 9 * 16, 9 * 16)
+                struct.pack_into("<IIII", image, 0x46A0, 1, 1, 0, 0)
+                size = 3 if label == "short" else 4
+                struct.pack_into("<IIQQQQQQ", image, 176, PT_GNU_EH_FRAME, 4, 0x4800, address, address, size, size, 4)
+                image[0x4800:0x4804] = data
+                name = "-".join(("omitted", "strict" if strict else "default", place, label))
+                source = Path(directory) / (name + ".elf")
+                output = Path(directory) / (name + ".out")
+                source.write_bytes(image)
+                result = subprocess.run([str(relinker), "--skip-sce-module", *strict, str(source), str(output)],
+                                        capture_output=True, text=True, timeout=20)
+                if accepted:
+                    assert result.returncode == 0, (name, result.returncode, result.stdout, result.stderr)
+                    headers = program_headers(output.read_bytes())
+                    assert all(header[0] != PT_GNU_EH_FRAME for header in headers), (name, headers)
+                else:
+                    assert result.returncode == 2 and "EH frame header" in result.stderr, (name, result.returncode, result.stdout, result.stderr)
+                    assert not output.exists(), (name, "output written for an unsupported EH frame header")
+
+
 def main():
     relinker = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory(prefix="anyps5-eh-frame-") as directory:
         header_bounds(relinker, directory)
         duplicate_headers(relinker, directory)
+        omitted_header(relinker, directory)
         for header_count in (7, 8):
             image = fixture(header_count)
             result, elf = relink(relinker, directory, "available-slots-" + str(header_count), image)

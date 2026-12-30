@@ -13,6 +13,8 @@ using namespace Elfpatcher;
 
 namespace {
 
+constexpr std::uint32_t kOmittedEhFrameHeader = 0xFFFFFF01;
+
 bool _rangeFits(const std::uint64_t offset, const std::uint64_t length, const std::size_t size) {
     return offset <= size && length <= size - offset;
 }
@@ -162,6 +164,9 @@ std::vector<ProgramHeader> ElfReader::ReadProgramHeaders() const {
             throw RelinkerException("Segment offset out of bounds", ph.Offset);
         if (ph.Type == PT_LOAD && ph.Alignment > 1 && !std::has_single_bit(ph.Alignment))
             throw RelinkerException("PT_LOAD alignment is not a power of two", ph.Offset);
+        if (ph.Type == PT_GNU_EH_FRAME && ph.FileSize >= sizeof(kOmittedEhFrameHeader) &&
+            _rangeFits(ph.Offset, sizeof(kOmittedEhFrameHeader), _fileBuffer.size()) && _readU32At(ph.Offset) == kOmittedEhFrameHeader)
+            ph.Type = PT_NULL;
 
         headers.push_back(ph);
         offset += header.ProgramHeaderEntrySize;

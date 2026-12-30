@@ -22,6 +22,8 @@ void PlaceRecords(Bytes data, Image& image, const std::vector<std::size_t>& load
         segment.Source = record.Source;
         segment.Placed = segment.Recorded = true;
     }
+    for (auto& segment : segments)
+        if (segment.Type == PT_GNU_EH_FRAME && !segment.Placed && !segment.MappedAddress) segment = {};
     for (auto index : loads) {
         auto& load = segments[index];
         if (!load.FileSize) continue;

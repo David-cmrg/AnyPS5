@@ -25,6 +25,7 @@ PT_INTERP = 3
 PT_TLS = 7
 PT_NOTE = 4
 PT_PHDR = 6
+PT_GNU_EH_FRAME = 0x6474E550
 SCE_COMMENT = 0x6FFFFF00
 SCE_VERSION = 0x6FFFFF01
 SCE_DYNLIBDATA = 0x61000000
@@ -958,6 +959,36 @@ class UnwrapTest(unittest.TestCase):
                 self.assertEqual((version[2], version[5]), (0, 0))
                 for header in headers:
                     self.assertLessEqual(header[2] + header[5], len(data))
+
+    def test_an_eh_frame_header_the_container_neither_maps_nor_stores_is_dropped(self):
+        for offset in (0x1300, 0x15C0, 0x15F0):
+            with self.subTest(offset=offset):
+                segments = default_segments() + [(PT_GNU_EH_FRAME, 4, offset, 0, 4, 4), (SCE_COMMENT, 4, 0x15A0, 0, 0x20, 0x10),
+                                                 (SCE_VERSION, 4, 0x15D8, 0, 0x10, 1)]
+                records = default_records() + [(0x402804, 0xAA0, 0x20)]
+                payloads = dict(default_payloads())
+                payloads[0xAA0] = pattern(11, 0x20)
+                payloads[0xAC0] = pattern(13, 0x10)
+                result, output = self.convert(build_container(segments, records, payloads))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                data, headers = read_program_headers(output)
+                self.assertEqual(headers[3], (0,) * 8)
+                comment, version = headers[4], headers[5]
+                self.assertEqual(data[comment[2]:comment[2] + comment[5]], pattern(11, 0x20))
+                self.assertEqual(data[version[2]:version[2] + version[5]], pattern(13, 0x10))
+
+    def test_an_eh_frame_header_the_container_stores_or_maps_is_kept(self):
+        for address, records, payloads in ((0, default_records() + [(0x302804, 0xAA0, 0x10)], {0xAA0: pattern(11, 0x10)}),
+                                           (0x1020, default_records(), {})):
+            with self.subTest(address=address):
+                segments = default_segments() + [(PT_GNU_EH_FRAME, 4, 0x1520, address, 0x10, 4)]
+                result, output = self.convert(build_container(segments, records, {**default_payloads(), **payloads}))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                data, headers = read_program_headers(output)
+                frame = headers[3]
+                self.assertEqual((frame[0], frame[3], frame[5]), (PT_GNU_EH_FRAME, address, 0x10))
+                expected = payloads[0xAA0] if payloads else pattern(9, 0x80)[0x20:0x30]
+                self.assertEqual(data[frame[2]:frame[2] + frame[5]], expected)
 
     def test_truncated_trailing_segment_is_refused(self):
         for kind in (PT_DYNAMIC, PT_INTERP, SCE_COMMENT, 0x60000042):

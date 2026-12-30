@@ -9,9 +9,11 @@ from test_guest_intel_trampolines import PLAIN_SITE, guest_fixture, main_fixture
 
 PT_GNU_EH_FRAME = 0x6474E550
 SEARCH_HEADER = bytes.fromhex("01 1b 03 3b 04 00 00 00 00 00 00 00")
+OMITTED_HEADER = bytes.fromhex("01 ff ff ff")
 
 
-def with_eh_frame(image, offset, address, size):
+def with_eh_frame(image, offset, address, header):
+    size = len(header)
     table, = struct.unpack_from("<Q", image, 32)
     count, = struct.unpack_from("<H", image, 56)
     slot = table + count * 56
@@ -20,7 +22,7 @@ def with_eh_frame(image, offset, address, size):
     struct.pack_into("<H", image, 56, count + 1)
     if size:
         assert image[offset:offset + size] == bytes(size), offset
-        image[offset:offset + size] = SEARCH_HEADER
+        image[offset:offset + size] = header
     return image
 
 
@@ -51,10 +53,14 @@ def main():
 
         plain_module = guest_fixture(PLAIN_SITE)
         assert convert("absent", main_fixture(), plain_module) == ([], [])
-        assert convert("executable", with_eh_frame(main_fixture(), 0, 0, 0), plain_module) == ([], [])
-        assert convert("module", main_fixture(), with_eh_frame(guest_fixture(PLAIN_SITE), 0, 0, 0)) == ([], [])
-        executable = with_eh_frame(main_fixture(), 0x4980, 0x4980, len(SEARCH_HEADER))
-        module = with_eh_frame(guest_fixture(PLAIN_SITE), 0x980, 0x2380, len(SEARCH_HEADER))
+        assert convert("executable", with_eh_frame(main_fixture(), 0, 0, b""), plain_module) == ([], [])
+        assert convert("module", main_fixture(), with_eh_frame(guest_fixture(PLAIN_SITE), 0, 0, b"")) == ([], [])
+        for label, executable_address, module_address in (("omitted-mapped", 0x4980, 0x2380), ("omitted-unmapped", 0, 0)):
+            executable = with_eh_frame(main_fixture(), 0x4980, executable_address, OMITTED_HEADER)
+            module = with_eh_frame(guest_fixture(PLAIN_SITE), 0x980, module_address, OMITTED_HEADER)
+            assert convert(label, executable, module) == ([], []), label
+        executable = with_eh_frame(main_fixture(), 0x4980, 0x4980, SEARCH_HEADER)
+        module = with_eh_frame(guest_fixture(PLAIN_SITE), 0x980, 0x2380, SEARCH_HEADER)
         assert convert("present", executable, module) == ([0x980], [0x1380])
     print("Windows empty exception frame header checks passed")
 

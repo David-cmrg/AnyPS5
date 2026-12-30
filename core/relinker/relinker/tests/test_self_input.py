@@ -7,6 +7,7 @@ import tempfile
 from test_game_patches import patch_site, patch_text
 from test_guest_module_directories import module_with_symbol
 from test_guest_intel_trampolines import main_fixture
+from test_windows_empty_eh_frame import OMITTED_HEADER, with_eh_frame
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "tools"))
 import unwrap_self
@@ -99,6 +100,17 @@ def main():
                     assert converted == expected, (options, main_bytes[:4], module_bytes[:4])
                 for path in converted:
                     path.unlink()
+
+        library.write_bytes(module)
+        frameless = with_eh_frame(main_fixture(), 0x4980, 0, OMITTED_HEADER)
+        for label, data in (("plain", frameless), ("container", wrap(frameless))):
+            if label == "container":
+                check_reader(work, reader, data)
+            source.write_bytes(data)
+            for options in ([], ["--windows"], ["--macos"]):
+                run(work, relinker, *options, source.name, target)
+                target.unlink()
+        source.write_bytes(executable)
 
         library.unlink()
         (library.parent / "provider").write_bytes(module)
