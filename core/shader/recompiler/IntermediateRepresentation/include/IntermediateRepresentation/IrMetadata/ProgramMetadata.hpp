@@ -49,6 +49,7 @@ struct IrProgramMetadata {
     std::vector<IrValue*> dynamicReads;
     std::vector<NanSpeculationCheck> nanSpeculationChecks;
     std::vector<IrValue*> nanSpeculationLaneWrites;
+    std::vector<IrValue*> relativeVectorWrites;
     std::uint32_t execWrites = 0u;
     std::uint32_t nanSpeculationCandidates = 0u;
     std::uint32_t nanSpeculationKept = 0u;

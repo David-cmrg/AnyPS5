@@ -78,7 +78,7 @@ Spill SpillWrittenInBranch(bool storedBeforeBranch, bool prefixBeforeRead = fals
     return spill;
 }
 
-Spill SpillBehindSelects(std::size_t selects, bool throughPhi) {
+Spill SpillBehindSelects(std::size_t selects, bool throughPhi, bool relative = true) {
     Spill spill;
     auto& b = spill.b;
     IrBlock& entry = *b.block;
@@ -93,7 +93,10 @@ Spill SpillBehindSelects(std::size_t selects, bool throughPhi) {
         entry.AddBranch(written);
         b.block = written;
     }
-    for (std::size_t index = 0; index < selects; ++index) slot = &b.emit(IrOpcode::SelectU32, IrType::U32, {&selected, &b.unknown(), slot});
+    for (std::size_t index = 0; index < selects; ++index) {
+        slot = &b.emit(IrOpcode::SelectU32, IrType::U32, {&selected, &b.unknown(), slot});
+        if (relative) b.program.Metadata().relativeVectorWrites.push_back(slot);
+    }
     if (throughPhi) {
         IrBlock& merge = b.newBlock();
         entry.AddBranch(&merge);
@@ -166,6 +169,71 @@ LoopSpill SpillWrittenInSomeIterations(bool maskedWrite, bool loadedFromUserData
     b.keep(*spill.read);
     carried.AddPhiOperand(spill.entry, &b.constant(0u));
     carried.AddPhiOperand(spill.merge, &slot);
+    return spill;
+}
+
+enum class Overwrite { Value, Immediate, MaskedValue, RelativeWrite, MaskedRelativeWrite };
+
+LoopSpill SpillOverwrittenInLoop(Overwrite overwrite) {
+    LoopSpill spill;
+    auto& b = spill.b;
+    spill.entry = b.block;
+    spill.loop = &b.newBlock();
+    IrBlock& exit = b.newBlock();
+    spill.entry->AddBranch(spill.loop);
+    spill.loop->AddBranch(spill.loop);
+    spill.loop->AddBranch(&exit);
+    spill.stored = &b.unknown();
+    auto& written = b.emit(IrOpcode::WriteLane, IrType::U32, {spill.stored, &b.constant(5u), &b.unknown()});
+    b.block = spill.loop;
+    auto& slot = b.emit(IrOpcode::Phi, IrType::U32, {});
+    spill.read = &b.emit(IrOpcode::ReadLane, IrType::U32, {&slot, &b.constant(5u)});
+    b.keep(*spill.read);
+    IrValue* next = overwrite == Overwrite::Immediate ? &b.constant(9u) : &b.unknown();
+    if (overwrite == Overwrite::MaskedValue || overwrite == Overwrite::MaskedRelativeWrite) {
+        auto& active = b.emit(IrOpcode::INotEqual32, IrType::Bool, {&b.unknown(), &b.constant(0u)});
+        next = &b.emit(IrOpcode::SelectU32, IrType::U32, {&active, next, &slot});
+    }
+    if (overwrite == Overwrite::RelativeWrite || overwrite == Overwrite::MaskedRelativeWrite) {
+        auto& hit = b.emit(IrOpcode::IEqual32, IrType::Bool, {&b.unknown(), &b.constant(2u)});
+        next = &b.emit(IrOpcode::SelectU32, IrType::U32, {&hit, next, &slot});
+        b.program.Metadata().relativeVectorWrites.push_back(next);
+    }
+    slot.AddPhiOperand(spill.entry, &written);
+    slot.AddPhiOperand(spill.loop, next);
+    return spill;
+}
+
+LoopSpill SpillThroughWindow(bool overwritten) {
+    LoopSpill spill;
+    auto& b = spill.b;
+    spill.entry = b.block;
+    spill.loop = &b.newBlock();
+    spill.then = &b.newBlock();
+    spill.merge = &b.newBlock();
+    IrBlock& exit = b.newBlock();
+    spill.entry->AddBranch(spill.loop);
+    spill.loop->AddBranch(spill.then);
+    spill.loop->AddBranch(spill.merge);
+    spill.then->AddBranch(spill.merge);
+    spill.merge->AddBranch(spill.loop);
+    spill.merge->AddBranch(&exit);
+    auto& initial = b.unknown();
+    spill.stored = &b.unknown();
+    b.block = spill.loop;
+    auto& carried = b.emit(IrOpcode::Phi, IrType::U32, {});
+    b.block = spill.then;
+    auto& written = b.emit(IrOpcode::WriteLane, IrType::U32, {spill.stored, &b.constant(5u), &carried});
+    b.block = spill.merge;
+    auto& slot = b.emit(IrOpcode::Phi, IrType::U32, {});
+    slot.AddPhiOperand(spill.loop, &carried);
+    slot.AddPhiOperand(spill.then, &written);
+    spill.read = &b.emit(IrOpcode::ReadLane, IrType::U32, {&slot, &b.constant(5u)});
+    b.keep(*spill.read);
+    static_cast<void>(b.emit(IrOpcode::StoreVectorWindow, IrType::Void, {&b.constant(0u), overwritten ? &b.unknown() : &slot}));
+    auto& loaded = b.emit(IrOpcode::LoadVectorWindow, IrType::U32, {&b.constant(0u)});
+    carried.AddPhiOperand(spill.entry, &initial);
+    carried.AddPhiOperand(spill.merge, &loaded);
     return spill;
 }
 
@@ -335,6 +403,46 @@ int main() {
         return stats.rewrittenReads == 1u && spill.read->Opcode() == IrOpcode::Identity && spill.read->Argument(0) == spill.stored;
     });
 
+    passed &= run("a lane overwritten after its write in a loop is read from the register", [] {
+        for (const auto overwrite : {Overwrite::Value, Overwrite::MaskedValue}) {
+            auto spill = SpillOverwrittenInLoop(overwrite);
+            const auto stats = ReadLaneEliminator{}.Eliminate(spill.b.program, 64u, 64u);
+            if (stats.rewrittenReads != 0u || spill.read->Opcode() != IrOpcode::ReadLane) return false;
+        }
+        return true;
+    });
+
+    passed &= run("a lane overwritten with a constant in a loop merges the scalar and the constant", [] {
+        auto spill = SpillOverwrittenInLoop(Overwrite::Immediate);
+        const auto stats = ReadLaneEliminator{}.Eliminate(spill.b.program, 64u, 64u);
+        if (stats.rewrittenReads != 1u || spill.read->Opcode() != IrOpcode::Identity) return false;
+        const IrValue* merged = spill.read->Resolve();
+        if (!merged->IsPhi() || merged->Parent() != spill.loop || incoming(*merged, spill.entry) != spill.stored) return false;
+        const IrValue* carried = incoming(*merged, spill.loop);
+        return carried != nullptr && carried->HasImmediate() && carried->ImmediateU32() == 9u;
+    });
+
+    passed &= run("a relative write in a loop keeps the scalar stored in the lane", [] {
+        for (const auto overwrite : {Overwrite::RelativeWrite, Overwrite::MaskedRelativeWrite}) {
+            auto spill = SpillOverwrittenInLoop(overwrite);
+            const auto stats = ReadLaneEliminator{}.Eliminate(spill.b.program, 64u, 64u);
+            if (stats.rewrittenReads != 1u || spill.read->Resolve() != spill.stored) return false;
+        }
+        return true;
+    });
+
+    passed &= run("a lane carried through the vector window in a loop keeps its scalar", [] {
+        auto spill = SpillThroughWindow(false);
+        const auto stats = ReadLaneEliminator{}.Eliminate(spill.b.program, 64u, 64u);
+        return stats.rewrittenReads == 1u && spill.read->Resolve() == spill.stored;
+    });
+
+    passed &= run("a lane overwritten in the vector window in a loop is read from the register", [] {
+        auto spill = SpillThroughWindow(true);
+        const auto stats = ReadLaneEliminator{}.Eliminate(spill.b.program, 64u, 64u);
+        return stats.rewrittenReads == 0u && spill.read->Opcode() == IrOpcode::ReadLane;
+    });
+
     passed &= run("a loop read before its same-block store uses the preceding iteration value", [] {
         Builder b;
         IrBlock& entry = *b.block;
@@ -394,6 +502,12 @@ int main() {
 
     passed &= run("a lane behind more selects than the search visits is read from the register", [] {
         auto spill = SpillBehindSelects(40000u, true);
+        const auto stats = ReadLaneEliminator{}.Eliminate(spill.b.program, 32u, 32u);
+        return stats.rewrittenReads == 0u && spill.read->Opcode() == IrOpcode::ReadLane;
+    });
+
+    passed &= run("a lane whose register passes ordinary writes under a mask is read from the register", [] {
+        auto spill = SpillBehindSelects(1u, true, false);
         const auto stats = ReadLaneEliminator{}.Eliminate(spill.b.program, 32u, 32u);
         return stats.rewrittenReads == 0u && spill.read->Opcode() == IrOpcode::ReadLane;
     });

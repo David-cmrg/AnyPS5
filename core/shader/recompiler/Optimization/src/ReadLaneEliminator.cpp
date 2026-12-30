@@ -631,6 +631,104 @@ bool isRecomputedAfterWrite(IrValue* stored, const IrValue* read, const std::vec
     return reaches(stored, read, barriers);
 }
 
+std::vector<const IrValue*> reachingWindowStores(const IrValue* load) {
+    std::vector<const IrValue*> stores;
+    const IrValue* index = load->Argument(0)->Resolve();
+    if (windowFlows == nullptr || !isImmediateU32(*index)) return stores;
+    windowFlows->EnsureIndexed();
+    const std::uint32_t slot = index->ImmediateU32();
+    std::vector<const IrBlock*> pending;
+    std::vector<std::uint8_t> visited;
+    const auto scan = [&](const IrBlock* block, bool started) {
+        const auto& ops = windowFlows->blockOps[block->Id()];
+        for (auto op = ops.rbegin(); op != ops.rend(); ++op) {
+            if (!started) {
+                started = op->inst == load;
+            } else if (op->isStore && op->slot == slot) {
+                stores.push_back(op->inst);
+                return;
+            }
+        }
+        for (const IrBlock* predecessor : block->Predecessors()) {
+            if (markVisited(visited, predecessor->Id())) pending.push_back(predecessor);
+        }
+    };
+    scan(load->Parent(), false);
+    while (!pending.empty()) {
+        const IrBlock* block = pending.back();
+        pending.pop_back();
+        scan(block, true);
+    }
+    return stores;
+}
+
+bool isOverwrittenAfterWrite(const IrValue* source, const IrValue* scalar, std::uint32_t lane, std::uint32_t waveSize, const std::vector<IrValue*>& laneWrites, const std::vector<std::uint8_t>& relativeWrites) {
+    struct Edge {
+        const IrValue* user;
+        const IrValue* operand;
+        const IrBlock* entry;
+    };
+    std::vector<Edge> edges;
+    std::vector<const IrValue*> pending{source->Resolve()};
+    std::vector<std::uint8_t> visited;
+    std::vector<const IrValue*> writes(laneWrites.begin(), laneWrites.end());
+    std::vector<std::uint8_t> holdsWrite;
+    for (const IrValue* write : writes) static_cast<void>(markVisited(holdsWrite, write->Id()));
+    const auto follow = [&](const IrValue* user, const IrValue* operand, const IrBlock* entry) {
+        edges.push_back({user, operand->Resolve(), entry});
+        pending.push_back(edges.back().operand);
+    };
+    while (!pending.empty()) {
+        const IrValue* value = pending.back();
+        pending.pop_back();
+        if (!markVisited(visited, value->Id())) continue;
+        if (value->IsPhi()) {
+            for (std::size_t index = 0; index < value->ArgumentCount(); index++) follow(value, value->Argument(index), value->PhiBlock(index));
+        } else if (value->Opcode() == IrOpcode::SelectU32) {
+            const bool relative = isVisited(relativeWrites, value->Id());
+            const IrValue* previous = value->Argument(2)->Resolve();
+            const IrValue* stored = value->Argument(1)->Resolve();
+            if (relative && stored->Opcode() == IrOpcode::SelectU32 && stored->Argument(2)->Resolve() == previous) stored = stored->Argument(1);
+            follow(value, stored, relative ? nullptr : value->Parent());
+            follow(value, previous, value->Parent());
+        } else if (value->Opcode() == IrOpcode::LoadVectorWindow) {
+            for (const IrValue* store : reachingWindowStores(value)) follow(value, store->Argument(1), store->Parent());
+        } else if (value->Opcode() == IrOpcode::WriteLane) {
+            const IrValue* selector = value->Argument(1)->Resolve();
+            if (!isImmediateU32(*selector)) return true;
+            if (selector->ImmediateU32() % waveSize != lane) {
+                follow(value, value->Argument(2), value->Parent());
+            } else if (!isVisited(holdsWrite, value->Id())) {
+                if (value->Argument(0)->Resolve() != scalar) return true;
+                static_cast<void>(markVisited(holdsWrite, value->Id()));
+                writes.push_back(value);
+            }
+        }
+    }
+
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (auto edge = edges.rbegin(); edge != edges.rend(); ++edge) {
+            if (isVisited(holdsWrite, edge->operand->Id()) && markVisited(holdsWrite, edge->user->Id())) changed = true;
+        }
+    }
+    std::vector<std::uint8_t> reached;
+    std::vector<const IrBlock*> blocks;
+    for (const IrValue* write : writes) {
+        if (markVisited(reached, write->Parent()->Id())) blocks.push_back(write->Parent());
+    }
+    while (!blocks.empty()) {
+        const IrBlock* block = blocks.back();
+        blocks.pop_back();
+        for (const IrBlock* successor : block->Successors()) {
+            if (markVisited(reached, successor->Id())) blocks.push_back(successor);
+        }
+    }
+    return std::ranges::any_of(edges, [&](const Edge& edge) {
+        return edge.entry != nullptr && isVisited(holdsWrite, edge.user->Id()) && !isVisited(holdsWrite, edge.operand->Id()) && isVisited(reached, edge.entry->Id());
+    });
+}
+
 class LaneValueAtBlocks {
 public:
     LaneValueAtBlocks(IrProgram& program, IrValue* value) : program(program), value(value) {}
@@ -877,6 +975,8 @@ ReadLaneEliminationStats ReadLaneEliminator::Eliminate(IrProgram& program, std::
         ~FlowScope() { windowFlows = nullptr; }
     } flowScope;
     windowFlows = &flows;
+    std::vector<std::uint8_t> relativeWrites;
+    for (const IrValue* write : program.Metadata().relativeVectorWrites) static_cast<void>(markVisited(relativeWrites, write->Id()));
 
     for (const auto& block : program.Blocks()) {
         for (IrValue* inst : block->Instructions()) {
@@ -916,7 +1016,7 @@ ReadLaneEliminationStats ReadLaneEliminator::Eliminate(IrProgram& program, std::
                 if (values.failed || values.values.empty()) continue;
                 IrValue* unique = uniqueLaneValue(inst, std::move(values.values), std::move(values.inValues));
                 if (unique == nullptr || dependsOn(unique, inst)) continue;
-                if (!isRecomputedAfterWrite(unique, inst, values.writes)) {
+                if (!isRecomputedAfterWrite(unique, inst, values.writes) && !isOverwrittenAfterWrite(inst->Argument(0), unique, lane, waveSize, values.writes, relativeWrites)) {
                     inst->ReplaceUsesWith(LaneValueAtBlocks(program, unique).At(inst->Parent(), inst), true);
                     flows.MarkMutated();
                     stats.rewrittenReads++;

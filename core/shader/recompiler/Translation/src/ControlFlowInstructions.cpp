@@ -410,7 +410,9 @@ void TranslationContext::writeRelativeVector(const RdnaOperand& base, IrValue& o
             } else merged = &ir.Select(ir.GetExec(), value.Value(), previous);
             IrValue* written = &ir.IEqual(offset, ir.Constant(reg - destination.reg));
             if (enable != nullptr) written = &ir.LogicalAnd(*written, *enable);
-            ir.SetVectorReg(static_cast<VectorReg>(reg), ir.Select(*written, *merged, previous));
+            IrValue& updated = ir.Select(*written, *merged, previous);
+            program.Metadata().relativeVectorWrites.push_back(&updated);
+            ir.SetVectorReg(static_cast<VectorReg>(reg), updated);
         }
         return;
     }
