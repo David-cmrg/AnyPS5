@@ -21,10 +21,10 @@ NAMED = ('--executable-module', 'SyntheticMain')
 HOST_LIBRARY = 'Needed module {0} resolved on the executable (--executable-module) is also a host library: {1}'
 
 
-def executable(needed=(), info=0x12, visibility=0, section=1, value=0x4020, tls=False):
+def executable(needed=(), info=0x12, visibility=0, section=1, value=0x4020, tls=False, sized=True):
     image = main_fixture()
     struct.pack_into('<I', image, 68, 7)
-    strings = b'\0relay#A#B\0provide#A#A\0consumer.prx\0'
+    strings = b'\0relay#A#B\0' + (b'provide#A#A' if sized else b'provide').ljust(12, b'\0') + b'consumer.prx\0'
     owner_offset = 23
     needed_offsets = []
     for name in needed:
@@ -37,8 +37,8 @@ def executable(needed=(), info=0x12, visibility=0, section=1, value=0x4020, tls=
     struct.pack_into('<QQq', image, 0x4900, 0x4a20, (1 << 32) | 6, 0)
     dynamic(image, 0x4600, 120, [(5, 0x4800), (10, len(strings)), (6, 0x4880), (11, 24),
                                  (4, 0x4840), (7, 0x4900), (8, 24), (9, 24),
-                                 (0x6100003f, 72), (1, owner_offset), (0x61000045, (1 << 48) | owner_offset)]
-            + [(1, offset) for offset in needed_offsets])
+                                 (1, owner_offset), (0x61000045, (1 << 48) | owner_offset)]
+            + ([(0x6100003f, 72)] if sized else []) + [(1, offset) for offset in needed_offsets])
     if tls:
         struct.pack_into('<IIQQQQQQ', image, 176, 7, 4, 0x4f80, 0x4f80, 0x4f80, 8, 64, 16)
     image[0x4000:0x400f] = b'\x48\x83\xec\x08\xff\x15' + struct.pack('<i', 0x4a20 - 0x400a) + b'\x48\x83\xc4\x08\xc3'
@@ -175,7 +175,8 @@ def check_resolved(relinker, work):
             ('two-options', consumer(), NAMED + ('--executable-module', 'SyntheticMain.prx'), 'SyntheticMain', 'SyntheticMain', {}),
             ('untyped-import', consumer(info=0x10), NAMED, 'SyntheticMain', 'SyntheticMain', {}),
             ('untyped-export', consumer(), NAMED, 'SyntheticMain', 'SyntheticMain', {'info': 0x10}),
-            ('protected-export', consumer(), NAMED, 'SyntheticMain', 'SyntheticMain', {'visibility': 3})):
+            ('protected-export', consumer(), NAMED, 'SyntheticMain', 'SyntheticMain', {'visibility': 3}),
+            ('hash-sized-export', consumer(), NAMED, 'SyntheticMain', 'SyntheticMain', {'sized': False})):
         for system in ('windows', 'linux', 'macos'):
             result, output, module = convert(relinker, work, 'resolved-' + label, system, options, guest, main_for(system, **attributes))
             assert result.returncode == 0, (label, system, result.stdout, result.stderr)
@@ -198,8 +199,14 @@ def check_resolved(relinker, work):
             else:
                 assert not any('SyntheticMain' in name for name in MachO(data).dylibs), (label, MachO(data).dylibs)
                 assert not any('SyntheticMain' in name for name in MachO(output.read_bytes()).dylibs), label
-                assert bind_dylibs(data).get('_provide') == (0x30, 0x0e), (label, bind_dylibs(data))
-                assert '_provide' in macos_exports(output.read_bytes()), label
+                name = '_provide' if attributes.get('sized', True) else '_provide#guest'
+                assert bind_dylibs(data).get(name) == (0x30, 0x0e), (label, bind_dylibs(data))
+                assert name in macos_exports(output.read_bytes()), label
+    result, output, module = convert(relinker, work, 'hash-sized-unscoped', 'linux', NAMED, consumer(qualifier=''), main_for('linux', sized=False))
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    if native_linux():
+        run = run_linux(work, output)
+        assert run.returncode == PROVIDED, (run.returncode, run.stdout, run.stderr)
     for system in ('windows', 'linux', 'macos'):
         result, output, module = convert(relinker, work, 'two-spellings', system, NAMED, consumer(needed='SyntheticMain.prx'), main_for(system),
                                          {'second.prx': consumer(needed='SyntheticMain.sprx', export='other')})

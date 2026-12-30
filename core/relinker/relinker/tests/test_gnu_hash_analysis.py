@@ -118,6 +118,9 @@ def main():
 
         elf = image(bucket_count=1)
         struct.pack_into("<Q", elf, SYMBOLS + 4 * 24 + 8, 0x2000)
+        run(relinker, work, "last-export-is-checked", elf, "Executable export charlie at 0x2000 is not inside an executable PT_LOAD segment")
+
+        struct.pack_into("<Q", elf, 64 + 40, 0x3000)
         run(relinker, work, "last-export-is-analyzed", elf, "invalid function range")
     print("GNU hash code analysis tests passed")
 

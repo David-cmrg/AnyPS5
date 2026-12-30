@@ -550,7 +550,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         return directory == "." ? std::string("app0") : "app0/" + directory;
     };
     if (!windows) {
-        const auto executableExports = macos ? std::set<std::string>{} : ExportedNames(dynamic);
+        const auto executableExports = ExportedNames(dynamic);
         for (std::size_t module = 0; module < images.size(); ++module) {
             auto& image = images[module];
             std::set<std::string> aliased;
@@ -560,6 +560,8 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
                 if (((symbol.Section == 0 && !declaresHost(symbol.Library) && !systemImports[module].contains(index)) || exported) && exports.contains(symbol.Name)) {
                     const auto bound = importBindings[module].find(index);
                     rename(image.Dynamic.DynSymData, image.Dynamic.DynStrData, index, bound == importBindings[module].end() ? symbol.Name : bound->second);
+                } else if (symbol.Section == 0 && (symbol.Library.empty() || onExecutable(symbol.Library)) && executableExports.contains(symbol.Name + GuestSymbolSuffix)) {
+                    rename(image.Dynamic.DynSymData, image.Dynamic.DynStrData, index, symbol.Name);
                 }
                 const auto shared = sharedExports.find(symbol.Name);
                 if (exported && shared != sharedExports.end() && shared->second.contains(module) && aliased.insert(symbol.Name).second)

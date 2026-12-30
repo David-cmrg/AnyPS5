@@ -6,6 +6,7 @@
 #include <relinker/analysis/UnusedNidFilter/EhFrameReader.hpp>
 #include <relinker/analysis/SceCodeExtent.hpp>
 #include <relinker/analysis/ReplacedPltStubs.hpp>
+#include <relinker/guest/GuestImage.hpp>
 #include <algorithm>
 #include <iterator>
 #include <sstream>
@@ -52,7 +53,7 @@ const NidReference* FindRouteImport(const std::vector<NidReference>& nidRefs, co
 
 }
 
-RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::shared_ptr<ISyscallScanner> syscallScanner, std::shared_ptr<ICallSiteResolver> callSiteResolver, std::shared_ptr<IValidationPolicy> validationPolicy, std::shared_ptr<ISysVDynamicSectionBuilder> dynamicSectionBuilder, std::shared_ptr<IUnusedNidFilter> unusedNidFilter, std::uint32_t unusedFilterLevel, Domain::IProgress& progress, const bool functionSymbolRoots, const bool lazyBinding, std::optional<std::vector<CodeRange>> dataTables, const bool preserveExecutablePreinit)
+RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::shared_ptr<ISyscallScanner> syscallScanner, std::shared_ptr<ICallSiteResolver> callSiteResolver, std::shared_ptr<IValidationPolicy> validationPolicy, std::shared_ptr<ISysVDynamicSectionBuilder> dynamicSectionBuilder, std::shared_ptr<IUnusedNidFilter> unusedNidFilter, std::uint32_t unusedFilterLevel, Domain::IProgress& progress, const bool functionSymbolRoots, const bool lazyBinding, std::optional<std::vector<CodeRange>> dataTables, const bool preserveExecutablePreinit, const bool qualifyNamedExports)
     : elfReader(std::move(elfReader))
     , syscallScanner(std::move(syscallScanner))
     , callSiteResolver(std::move(callSiteResolver))
@@ -65,6 +66,7 @@ RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::s
     , lazyBinding(lazyBinding)
     , knownDataTables(std::move(dataTables))
     , preserveExecutablePreinit(preserveExecutablePreinit)
+    , qualifyNamedExports(qualifyNamedExports)
 {
     if (!this->elfReader || !this->syscallScanner || !this->callSiteResolver || !this->validationPolicy || !this->dynamicSectionBuilder || !this->unusedNidFilter) throw RelinkerException("Missing relinker pipeline dependency");
     if (unusedFilterLevel > 2) throw RelinkerException("Unused NID filter level must be 0, 1 or 2");
@@ -323,6 +325,7 @@ RelinkResult RelinkerPipeline::Relink() {
     const std::optional<ByteCount> dynSymTabSize = hasTag(DT_OS_SYMTABSZ)
         ? std::optional<ByteCount>(getTagValue(DT_OS_SYMTABSZ)) : std::nullopt;
     std::optional<ByteCount> dynSymTabBound = dynSymTabSize;
+    std::optional<ByteCount> exportTableSize = dynSymTabSize;
     std::optional<std::uint32_t> emptyGnuHashFirstSymbol;
     std::optional<ByteCount> maxInferredSymTabBytes;
     if (hasSceDynlibData && hasTag(DT_OS_SYMTAB)) {
@@ -447,6 +450,8 @@ RelinkResult RelinkerPipeline::Relink() {
         dynSymTabBound = symbolCount * symEntSize;
         if (emptyGnuHashFirstSymbol)
             maxInferredSymTabBytes = maxSymTabBytes;
+        else
+            exportTableSize = dynSymTabBound;
     }
     validateSceTableRange(DT_OS_SYMTAB, dynSymTabOffset, dynSymTabSize.value_or(0), "Dynamic symbol table");
 
@@ -908,8 +913,8 @@ RelinkResult RelinkerPipeline::Relink() {
 
     std::vector<std::pair<ByteCount, std::string>> exportedSymbols;
     std::vector<VirtualAddress> exportedFunctions;
-    if (hasTag(DT_OS_SYMTABSZ)) {
-        const auto symbolBytes = getTagValue(DT_OS_SYMTABSZ);
+    if (exportTableSize) {
+        const auto symbolBytes = *exportTableSize;
         if (symbolBytes % symEntSize != 0 || dynSymTabOffset > raw.size() || symbolBytes > raw.size() - dynSymTabOffset)
             throw RelinkerException("Invalid executable dynamic symbol table size");
         std::map<std::string, const std::uint8_t*> exportEntries;
@@ -921,11 +926,18 @@ RelinkResult RelinkerPipeline::Relink() {
             std::uint32_t sourceName = 0;
             std::memcpy(&sourceName, symbol, sizeof(sourceName));
             auto name = readCStr(sourceName);
-            name.resize(name.find('#') == std::string::npos ? name.size() : name.find('#'));
+            const auto qualifier = name.find('#');
+            if (qualifier != std::string::npos) name.resize(qualifier);
             const FileByteOffset entryOffset = dynSymTabOffset + off;
             const auto type = symbol[4] & 15;
-            if (name.empty())
+            if (name.empty()) {
+                if (!dynSymTabSize) continue;
                 throw RelinkerException("Empty executable export name", entryOffset);
+            }
+            if (!dynSymTabSize && (symbol[4] >> 4) == STB_GNU_UNIQUE) {
+                progress.Message("Executable symbol " + name + " has GNU unique binding and is not exported\n");
+                continue;
+            }
             if ((symbol[4] >> 4) > STB_WEAK || (symbol[5] & ~3) != 0 || (type != STT_NOTYPE && type != STT_OBJECT && type != STT_FUNC && type != STT_TLS))
                 throw RelinkerException("Unsupported executable export attributes: " + name, entryOffset);
             if (const auto [previous, inserted] = exportEntries.emplace(name, symbol); !inserted && std::memcmp(previous->second + 4, symbol + 4, symEntSize - 4) != 0)
@@ -955,12 +967,18 @@ RelinkResult RelinkerPipeline::Relink() {
                 });
                 if (!mapped) {
                     std::ostringstream message;
+                    if (!dynSymTabSize && type == STT_NOTYPE && size == 0) {
+                        message << "Executable marker " << name << " at 0x" << std::hex << value << " is outside every PT_LOAD segment and is not exported\n";
+                        progress.Message(message.str());
+                        continue;
+                    }
                     message << "Executable export " << name << " at 0x" << std::hex << value
                             << (size > 1 ? " (" + std::to_string(size) + " bytes) does not fit inside " : " is not inside ")
                             << (flags != 0 ? "an executable" : "a") << " PT_LOAD segment";
                     throw RelinkerException(message.str(), entryOffset);
                 }
             }
+            if (qualifyNamedExports && !dynSymTabSize && qualifier == std::string::npos) name += GuestSymbolSuffix;
             exportedSymbols.emplace_back(off, std::move(name));
             const auto binding = symbol[4] >> 4;
             if ((binding == STB_GLOBAL || binding == STB_WEAK) && type == STT_FUNC && section != SHN_ABS)
