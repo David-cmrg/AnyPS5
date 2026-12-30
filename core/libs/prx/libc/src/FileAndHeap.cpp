@@ -1849,10 +1849,28 @@ std::int64_t APS5_VABI ftello_nid_postfix(FileStream* stream) {
 #ifdef _WIN32
     auto* native = GetNativeStream(stream);
     if (IsPipeStream(native)) { errno = 29; return -1; }
+    const NativeStreamLock lock(native);
+    if (!WritingStream(native)) {
+        const std::int64_t unread = reinterpret_cast<const UcrtStreamState*>(native)->count;
+        const auto position = ::_telli64(::_fileno(native));
+        if (position >= 0 && position < unread) { errno = 29; return -1; }
+        if (position == unread) return 0;
+    }
     const auto result = _ftelli64(native);
 #else
     static_assert(sizeof(off_t) == 8);
-    const auto result = ::ftello(GetNativeStream(stream));
+    auto* native = GetNativeStream(stream);
+#ifdef __GLIBC__
+    constexpr int GlibcReadsPushback = 0x0100;
+    const NativeStreamLock lock(native);
+    auto result = ::ftello(native);
+    if ((native->_flags & GlibcReadsPushback) != 0) {
+        if (result >= 0 && native->_IO_buf_base == nullptr) result -= native->_IO_read_end - native->_IO_read_ptr;
+        if (result < 0) { errno = 29; return -1; }
+    }
+#else
+    const auto result = ::ftello(native);
+#endif
 #endif
     if (result == -1 && errno == EOVERFLOW) errno = 84;
     return result;

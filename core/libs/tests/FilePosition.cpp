@@ -31,6 +31,7 @@ static void Check(bool value, int line) {
 #define Require(value) Check((value), __LINE__)
 
 constexpr int UntouchedErrno = 7;
+constexpr int GuestEspipe = 29;
 
 static void CheckFseekBounds() {
     FileStream file(TemporaryFile::Open());
@@ -104,6 +105,75 @@ static void CheckRejectedBufferedSeeks() {
     RemovePathAlias_nid_no_patch("/failed-seek");
     Require(std::filesystem::remove(root / "input"));
     Require(std::filesystem::remove(root));
+}
+
+static void CheckPosition(FileStream* stream, std::int64_t expected) {
+    std::int64_t position = 0;
+    errno = UntouchedErrno;
+    Require(ftello_nid_postfix(stream) == expected && errno == (expected < 0 ? GuestEspipe : UntouchedErrno));
+    errno = UntouchedErrno;
+    Require(ftell_nid_postfix(stream) == expected && errno == (expected < 0 ? GuestEspipe : UntouchedErrno));
+    errno = UntouchedErrno;
+    Require(fgetpos_nid_postfix(stream, &position) == (expected < 0 ? -1 : 0) && errno == (expected < 0 ? GuestEspipe : UntouchedErrno));
+    if (expected >= 0) Require(position == expected);
+    else Require(fseeko_nid_postfix(stream, 1, SEEK_CUR) == -1 && errno == GuestEspipe);
+    Require(ferror_nid_postfix(stream) == 0);
+}
+
+static void CheckPositionsAfterPushback() {
+    constexpr int Unbuffered = 2;
+    FileStream unused(TemporaryFile::Open());
+    Require(ungetc_nid_postfix('x', &unused) == 'x');
+    CheckPosition(&unused, -1);
+    Require(ungetc_nid_postfix('y', &unused) == 'y' && fgetc_nid_postfix(&unused) == 'y');
+    CheckPosition(&unused, -1);
+    Require(fgetc_nid_postfix(&unused) == 'x');
+    CheckPosition(&unused, 0);
+    unused.Close();
+    for (const std::string_view contents : {std::string_view(), std::string_view("abc")}) {
+        for (const bool unbuffered : {false, true}) {
+            const auto size = static_cast<std::int64_t>(contents.size());
+            FileStream file(TemporaryFile::Open());
+            Require(fwrite_nid_postfix(contents.data(), 1, contents.size(), &file) == contents.size());
+            const auto restart = [&] {
+                rewind_nid_postfix(&file);
+                if (unbuffered) Require(setvbuf_nid_postfix(&file, nullptr, Unbuffered, 0) == 0);
+                CheckPosition(&file, 0);
+            };
+            restart();
+            Require(ungetc_nid_postfix('x', &file) == 'x');
+            CheckPosition(&file, -1);
+            Require(fgetc_nid_postfix(&file) == 'x');
+            CheckPosition(&file, 0);
+            restart();
+            Require(ungetc_nid_postfix('x', &file) == 'x' && ungetc_nid_postfix('y', &file) == 'y');
+            CheckPosition(&file, -1);
+            Require(fgetc_nid_postfix(&file) == 'y');
+            CheckPosition(&file, -1);
+            Require(fgetc_nid_postfix(&file) == 'x');
+            CheckPosition(&file, 0);
+            restart();
+            for (const char expected : contents) Require(fgetc_nid_postfix(&file) == expected);
+            Require(fgetc_nid_postfix(&file) == EOF);
+            CheckPosition(&file, size);
+            Require(ungetc_nid_postfix('x', &file) == 'x');
+            CheckPosition(&file, size - 1);
+            Require(fgetc_nid_postfix(&file) == 'x');
+            CheckPosition(&file, size);
+            Require(fgetc_nid_postfix(&file) == EOF);
+            CheckPosition(&file, size);
+            if (size != 0) {
+                restart();
+                Require(fgetc_nid_postfix(&file) == 'a' && ungetc_nid_postfix('a', &file) == 'a');
+                CheckPosition(&file, 0);
+                Require(ungetc_nid_postfix('q', &file) == 'q');
+                CheckPosition(&file, -1);
+                Require(fgetc_nid_postfix(&file) == 'q' && fgetc_nid_postfix(&file) == 'a');
+                CheckPosition(&file, 1);
+            }
+            file.Close();
+        }
+    }
 }
 
 static void CheckConcurrentRelativeSeeks() {
@@ -228,7 +298,6 @@ static void CheckAccepted(Seek seek, FileStream& stream) {
 }
 
 constexpr int GuestEpipe = 32;
-constexpr int GuestEspipe = 29;
 
 static void CheckPipeReaderSeeks(Seek seek) {
     Pipe pipe;
@@ -286,6 +355,7 @@ int main() {
     }
 #endif
     CheckRejectedBufferedSeeks();
+    CheckPositionsAfterPushback();
     CheckConcurrentRelativeSeeks();
     CheckFseekBounds();
     CheckFailedSeekKeepsPosition();
