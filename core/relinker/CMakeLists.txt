@@ -80,6 +80,7 @@ add_library(relinker_core STATIC
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/Self/SelfReader.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/Self/SelfSegmentLayout.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/RelrRelocations.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/RelocationSymbolCount.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/SyscallScanner.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/CallSiteResolver.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/CodeInstructionCollector.cpp

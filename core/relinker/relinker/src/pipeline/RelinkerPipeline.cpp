@@ -18,6 +18,7 @@
 #include <tuple>
 #include <utility>
 #include <domain/ImportModule.hpp>
+#include <relinker/parsing/RelocationSymbolCount.hpp>
 #include <relinker/parsing/RelrRelocations.hpp>
 
 namespace Relinker {
@@ -507,25 +508,21 @@ RelinkResult RelinkerPipeline::Relink() {
         return relaOff + off;
     };
 
-    bool triedDynsymSectionFallback = false;
-    auto expandDynSymTabBoundFromDynsymSection = [&]() {
-        if (triedDynsymSectionFallback || !emptyGnuHashFirstSymbol || !maxInferredSymTabBytes)
-            return;
-        triedDynsymSectionFallback = true;
+    auto dynsymSectionSymbolCount = [&]() -> std::optional<std::uint64_t> {
         const FileByteOffset shoff = elfHeader.SectionHeaderOffset;
         if (shoff == 0 || elfHeader.SectionHeaderEntrySize != kShdrEntrySize)
-            return;
+            return std::nullopt;
         std::uint64_t sectionCount = elfHeader.SectionHeaderCount;
         if (sectionCount == 0) {
             if (shoff > raw.size() || raw.size() - shoff < kShdrEntrySize)
-                return;
+                return std::nullopt;
             std::memcpy(&sectionCount, raw.data() + shoff + kShdrSizeOffset, sizeof(sectionCount));
         }
         if (sectionCount <= 1 || sectionCount > raw.size() / kShdrEntrySize)
-            return;
+            return std::nullopt;
         const ByteCount tableSize = sectionCount * kShdrEntrySize;
         if (shoff > raw.size() || tableSize > raw.size() - shoff)
-            return;
+            return std::nullopt;
         for (std::uint64_t i = 1; i < sectionCount; ++i) {
             const FileByteOffset entryOff = shoff + i * kShdrEntrySize;
             std::uint32_t shType = 0;
@@ -544,12 +541,22 @@ RelinkResult RelinkerPipeline::Relink() {
             std::memcpy(&shSize, raw.data() + entryOff + kShdrSizeOffset, sizeof(shSize));
             if (shSize % symEntSize != 0 || shSize / symEntSize < *emptyGnuHashFirstSymbol)
                 throw RelinkerException("Invalid dynamic symbol count", dynSymTabOffset);
-            const std::uint64_t count = shSize / symEntSize;
-            if (count > std::numeric_limits<std::uint32_t>::max() || count > *maxInferredSymTabBytes / symEntSize)
-                throw RelinkerException("Dynamic symbol table: unmapped address", dynSymTabOffset);
-            dynSymTabBound = count * symEntSize;
-            return;
+            return shSize / symEntSize;
         }
+        return std::nullopt;
+    };
+
+    bool triedDynSymTabExpansion = false;
+    auto expandDynSymTabBound = [&]() {
+        if (triedDynSymTabExpansion || !emptyGnuHashFirstSymbol || !maxInferredSymTabBytes)
+            return;
+        triedDynSymTabExpansion = true;
+        const auto sectionCount = dynsymSectionSymbolCount();
+        const std::uint64_t count = sectionCount ? *sectionCount
+            : std::max<std::uint64_t>(*emptyGnuHashFirstSymbol, ReadRelocationSymbolCount(raw, programHeaders, dynTags));
+        if (count > std::numeric_limits<std::uint32_t>::max() || count > *maxInferredSymTabBytes / symEntSize)
+            throw RelinkerException("Dynamic symbol table: unmapped address", dynSymTabOffset);
+        dynSymTabBound = count * symEntSize;
     };
 
     auto symbolEntryPos = [&](const std::uint32_t symIdx) -> FileByteOffset {
@@ -558,7 +565,7 @@ RelinkResult RelinkerPipeline::Relink() {
         if (symOff < dynSymTabOffset || symOff > raw.size() || raw.size() - symOff < symEntSize)
             throw RelinkerException("Symbol table entry out of bounds", symOff);
         if (dynSymTabBound && (off > *dynSymTabBound || symEntSize > *dynSymTabBound - off)) {
-            expandDynSymTabBoundFromDynsymSection();
+            expandDynSymTabBound();
             if (off > *dynSymTabBound || symEntSize > *dynSymTabBound - off)
                 throw RelinkerException("Symbol table entry out of bounds", symOff);
         }

@@ -53,7 +53,7 @@ def module(names=("alpha", "bravo", "charlie"), bucket_count=3):
     return image, names
 
 
-def check_import_only(relinker):
+def check_import_only(relinker, sections):
     image, _ = module((), bucket_count=1)
     strings = b"\0shared#A#B\0"
     image[STRINGS:STRINGS + len(strings)] = strings
@@ -63,11 +63,12 @@ def check_import_only(relinker):
     dynamic(image, 0x600, 176, [(5, STRINGS + 0x1A00), (10, len(strings)),
                                (6, SYMBOLS + 0x1A00), (11, 24), (0x6FFFFEF5, HASH + 0x1A00),
                                (7, 0x2300), (8, 24), (9, 24)])
-    struct.pack_into("<Q", image, 40, len(image))
-    struct.pack_into("<HHH", image, 58, 64, 3, 0)
-    image.extend(bytes(64))
-    image.extend(struct.pack("<IIQQQQIIQQ", 0, 11, 2, SYMBOLS + 0x1A00, SYMBOLS, 48, 2, 1, 8, 24))
-    image.extend(struct.pack("<IIQQQQIIQQ", 0, 3, 2, STRINGS + 0x1A00, STRINGS, len(strings), 0, 0, 1, 0))
+    if sections:
+        struct.pack_into("<Q", image, 40, len(image))
+        struct.pack_into("<HHH", image, 58, 64, 3, 0)
+        image.extend(bytes(64))
+        image.extend(struct.pack("<IIQQQQIIQQ", 0, 11, 2, SYMBOLS + 0x1A00, SYMBOLS, 48, 2, 1, 8, 24))
+        image.extend(struct.pack("<IIQQQQIIQQ", 0, 3, 2, STRINGS + 0x1A00, STRINGS, len(strings), 0, 0, 1, 0))
 
     with tempfile.TemporaryDirectory(prefix="anyps5-gnu-hash-import-only-") as directory:
         for windows in (False, True):
@@ -154,6 +155,7 @@ def main():
 
 if __name__ == "__main__":
     if sys.argv[2:] == ["import-only"]:
-        check_import_only(Path(sys.argv[1]).resolve())
+        for sections in (True, False):
+            check_import_only(Path(sys.argv[1]).resolve(), sections)
     else:
         main()

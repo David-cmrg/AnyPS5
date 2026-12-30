@@ -59,6 +59,53 @@ Bytes Fixture() {
     return bytes;
 }
 
+constexpr std::uint64_t RelocationSymbols = 0x4000;
+
+Bytes RelocationFixture(const std::initializer_list<std::pair<std::int64_t, std::uint64_t>> tags,
+                        const std::initializer_list<std::uint64_t> relocations, const std::uint32_t sceType = 0x61000000) {
+    Bytes bytes(0x400);
+    std::memcpy(bytes.data(), Fixture().data(), 64);
+    Write<std::uint64_t>(bytes, 40, 0);
+    Write<std::uint16_t>(bytes, 56, 3);
+    Write<std::uint16_t>(bytes, 60, 0);
+    Write<std::uint16_t>(bytes, 62, 0);
+    const std::uint64_t segments[][4] = {{1, 0x200, 0x1000, 0x200}, {2, 0x100, 0, tags.size() * 16 + 16}, {sceType, 0x200, 0, 0x200}};
+    for (std::size_t index = 0; index < 3; ++index) {
+        const auto header = 64 + index * 56;
+        Write<std::uint32_t>(bytes, header, static_cast<std::uint32_t>(segments[index][0]));
+        Write<std::uint64_t>(bytes, header + 8, segments[index][1]);
+        Write<std::uint64_t>(bytes, header + 16, segments[index][2]);
+        Write<std::uint64_t>(bytes, header + 32, segments[index][3]);
+        Write<std::uint64_t>(bytes, header + 40, segments[index][3]);
+    }
+    std::size_t position = 0x100;
+    for (const auto& [tag, value] : tags) {
+        Write(bytes, position, tag);
+        Write(bytes, position + 8, value);
+        position += 16;
+    }
+    position = 0x208;
+    for (const auto relocation : relocations) {
+        Write(bytes, position, relocation);
+        position += 24;
+    }
+    return bytes;
+}
+
+std::uint64_t Relocation(const std::uint64_t symbol, const std::uint64_t type) {
+    return (symbol << 32) | type;
+}
+
+void RejectRelocationCount(Bytes bytes, const std::string& expected) {
+    try {
+        Relinker::ElfReader(std::move(bytes)).ReadDynamicSymbolCount(RelocationSymbols, 1);
+    } catch (const Relinker::RelinkerException& error) {
+        if (std::string(error.what()).find(expected) == std::string::npos) throw;
+        return;
+    }
+    throw std::runtime_error("Invalid relocation table was accepted: " + expected);
+}
+
 Bytes TlsFixture(const std::uint64_t address, const std::uint64_t fileSize, const std::uint64_t memorySize, const std::uint64_t alignment) {
     auto bytes = Fixture();
     std::memcpy(bytes.data() + 0x260, bytes.data() + 64, 56);
@@ -596,6 +643,39 @@ int main() {
                 return;
             }
             throw std::runtime_error("Invalid section metadata was accepted");
+        }},
+        {"dynamic symbol count without a symbol section", [] {
+            const auto count = [](Bytes bytes, const std::uint32_t minimum) {
+                return Relinker::ElfReader(std::move(bytes)).ReadDynamicSymbolCount(RelocationSymbols, minimum);
+            };
+            const auto both = {Relocation(2, 6), Relocation(1, 1), Relocation(5, 7)};
+            Require(count(RelocationFixture({{7, 0x1000}, {8, 48}, {23, 0x1030}, {2, 24}}, both), 1) == 6);
+            Require(count(RelocationFixture({{7, 0x1000}, {8, 48}, {23, 0x1030}, {2, 24}}, both), 9) == 9);
+            Require(count(RelocationFixture({{7, 0x1000}, {8, 48}}, both), 1) == 3);
+            Require(count(RelocationFixture({{0x6100002f, 0}, {0x61000031, 48}, {0x61000029, 48}, {0x6100002d, 24}}, both), 1) == 6);
+            Require(count(RelocationFixture({{0x61000029, 48}, {2, 24}}, both), 1) == 6);
+            Require(count(RelocationFixture({{0x61000029, 0x230}, {0x6100002d, 24}}, both, 0x6fffff01), 1) == 6);
+            Require(count(RelocationFixture({{7, 0x1000}, {8, 48}}, {Relocation(7, 0), Relocation(1, 6)}), 1) == 2);
+            Require(count(RelocationFixture({{7, 0x1000}, {8, 24}}, {Relocation(0xffffffff, 6)}), 1) == 0x100000000);
+            Require(count(RelocationFixture({{7, 0x9000}, {8, 0}}, {}), 1) == 1);
+            Require(count(RelocationFixture({}, both), 1) == 1);
+            auto noDynamic = RelocationFixture({{7, 0x1000}, {8, 48}}, both);
+            Write<std::uint32_t>(noDynamic, 120, 0x6fffff01);
+            Require(count(std::move(noDynamic), 1) == 1);
+        }},
+        {"relocation tables that give no dynamic symbol count", [] {
+            const std::string incomplete = "Incomplete or invalid relocation table";
+            const std::string unmapped = "Relocation table is not file-backed";
+            const std::string conflicting = "Conflicting relocation table tags";
+            RejectRelocationCount(RelocationFixture({{7, 0x1000}, {8, 23}}, {}), incomplete);
+            RejectRelocationCount(RelocationFixture({{8, 24}}, {}), incomplete);
+            RejectRelocationCount(RelocationFixture({{7, 0xfff}, {8, 24}}, {}), unmapped);
+            RejectRelocationCount(RelocationFixture({{7, 0x11e9}, {8, 24}}, {}), unmapped);
+            RejectRelocationCount(RelocationFixture({{23, 0x1000}, {2, 0xfffffffffffffff0}}, {}), unmapped);
+            RejectRelocationCount(RelocationFixture({{0x61000029, 0x1e9}, {0x6100002d, 24}}, {}), unmapped);
+            RejectRelocationCount(RelocationFixture({{0x61000029, 0x3e9}, {0x6100002d, 24}}, {}, 0x6fffff01), unmapped);
+            RejectRelocationCount(RelocationFixture({{7, 0x1000}, {7, 0x1018}, {8, 24}}, {}), conflicting);
+            RejectRelocationCount(RelocationFixture({{7, 0x1000}, {0x6100002f, 0}, {8, 24}}, {}), conflicting);
         }},
         {"extended section header count and name table index bounds", [] {
             for (const std::uint64_t count : {std::uint64_t{0x300 / 64 - 1}, std::uint64_t{0x300 / 64 + 1}, std::numeric_limits<std::uint64_t>::max()}) {

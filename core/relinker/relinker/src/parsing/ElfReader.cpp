@@ -1,4 +1,5 @@
 #include <relinker/parsing/ElfReader.hpp>
+#include <relinker/parsing/RelocationSymbolCount.hpp>
 #include <elfpatcher/general/ElfConstants.hpp>
 #include <relinker/domain/Types.hpp>
 #include <algorithm>
@@ -329,7 +330,12 @@ std::uint64_t ElfReader::ReadDynamicSymbolCount(const FileByteOffset symbolOffse
     const auto symbols = std::find_if(sections.begin(), sections.end(), [&](const auto& section) {
         return section.Type == SHT_DYNSYM && section.Offset == symbolOffset;
     });
-    if (symbols == sections.end()) return minimum;
+    if (symbols == sections.end()) {
+        const auto headers = ReadProgramHeaders();
+        const auto dynamic = std::find_if(headers.begin(), headers.end(), [](const auto& header) { return header.Type == PT_DYNAMIC; });
+        if (dynamic == headers.end()) return minimum;
+        return std::max<std::uint64_t>(minimum, ReadRelocationSymbolCount(_fileBuffer, headers, ReadDynamicTags(*dynamic)));
+    }
     const auto size = symbols->SectionSize;
     if (size % kSymEntrySize != 0 || size / kSymEntrySize < minimum)
         throw RelinkerException("Invalid dynamic symbol count", symbolOffset);

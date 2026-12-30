@@ -148,6 +148,14 @@ def with_empty_gnu_hash_and_dynsym(symbol_index, linux):
     return image
 
 
+def without_sections(image):
+    image = bytearray(image)
+    struct.pack_into("<Q", image, 40, 0)
+    struct.pack_into("<HH", image, 60, 0, 0)
+    image[0xE00:0xEC0] = bytes(0xC0)
+    return image
+
+
 def run(relinker, work, name, image, expected_error=None, target="windows", filter_level=None):
     source = work / (name + ".elf")
     output = work / (name + ".out")
@@ -285,6 +293,12 @@ def main():
             run(relinker, work, f"gnu-empty-buckets-dynsym-past-end-{output_target}",
                 with_empty_gnu_hash_and_dynsym(3, output_target == "linux"),
                 "Symbol table entry out of bounds", target=output_target)
+            stripped = without_sections(with_empty_gnu_hash_and_dynsym(2, output_target == "linux"))
+            run(relinker, work, f"gnu-empty-buckets-without-sections-{output_target}", stripped, target=output_target)
+            stripped_past_load = with_load_file_size(
+                without_sections(with_empty_gnu_hash_and_dynsym(42, output_target == "linux")), 0xA00)
+            run(relinker, work, f"gnu-empty-buckets-without-sections-past-load-{output_target}", stripped_past_load,
+                "Dynamic symbol table: unmapped address", target=output_target)
         run(relinker, work, "symbol-entry-at-sce-segment-end",
             fixture(symtab=0x780, symbol_bytes=0x30, sce_size=0x7B0))
         run(relinker, work, "offset-max-empty-table",
