@@ -821,6 +821,14 @@ bool GrantsAccess(int fd, bool write) {
     return access == ReadWrite || access == (write ? WriteOnly : ReadOnly);
 }
 
+#ifdef _WIN32
+bool AllowsEmptyTransfer(int fd, bool write) {
+    if (WindowsDescriptorHandle_nid_no_patch(fd) != INVALID_HANDLE_VALUE && GrantsAccess(fd, write)) return true;
+    errno = EBADF;
+    return false;
+}
+#endif
+
 bool IsVnode(int fd) {
     if (fd < 0 || File::IsRandomDevice(fd) || GuestSockets::IsOpen(fd)) return false;
     if (File::IsArchivedFile(fd)) return true;

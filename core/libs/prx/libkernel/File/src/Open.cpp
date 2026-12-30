@@ -181,6 +181,7 @@ static std::int64_t NativeRead(int fd, void* buf, std::size_t n) {
         return -1;
     }
     auto positioned = File::LockPositionedTransfer(fd);
+    if (n == 0 && !File::AllowsEmptyTransfer(fd, false)) return -1;
     if (File::OpenPipe pipe(fd, positioned); pipe) return pipe.Read(buf, n);
     const auto handle = WindowsDescriptorHandle_nid_no_patch(fd);
     if (handle == INVALID_HANDLE_VALUE) {
@@ -214,6 +215,7 @@ void File::RaiseBrokenPipeAfterWrite(bool failed) {
 static std::int64_t NativeWrite(int fd, const void* buf, std::size_t n) {
     auto positioned = File::LockPositionedTransfer(fd);
     const File::WriteSync sync(fd);
+    if (n == 0 && !File::AllowsEmptyTransfer(fd, true)) return -1;
     if (File::OpenPipe pipe(fd, positioned); pipe) return pipe.Write(buf, n);
     if (File::HasFixedSizeWrites(fd)) {
         const auto position = ::_lseeki64(fd, 0, SEEK_CUR);

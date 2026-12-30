@@ -60,10 +60,70 @@ struct ScopedTempDirectory {
     }
 };
 
+void CheckEmptyTransfers(int descriptor, bool readable, bool writable, bool positioned) {
+    char byte = 0;
+    const KernelIovec empty{&byte, 0};
+    const auto check = [&](auto call, bool allowed) {
+        if (!allowed) {
+            CHECK_FAIL(call(), GuestEbadf);
+            return;
+        }
+        *__error_nid_postfix() = SentinelErrno;
+        CHECK(call() == 0);
+        CHECK(*__error_nid_postfix() == SentinelErrno);
+    };
+    check([&] { return sceKernelRead(descriptor, &byte, 0); }, readable);
+    check([&] { return sceKernelRead(descriptor, nullptr, 0); }, readable);
+    check([&] { return sceKernelReadv(descriptor, &empty, 1); }, readable);
+    check([&] { return sceKernelReadv(descriptor, &empty, 0); }, readable);
+    check([&] { return sceKernelWrite(descriptor, &byte, 0); }, writable);
+    check([&] { return sceKernelWrite(descriptor, nullptr, 0); }, writable);
+    check([&] { return sceKernelWritev(descriptor, &empty, 1); }, writable);
+    check([&] { return sceKernelWritev(descriptor, &empty, 0); }, writable);
+    if (!positioned) return;
+    check([&] { return sceKernelPread(descriptor, &byte, 0, 0); }, readable);
+    check([&] { return sceKernelPreadv(descriptor, &empty, 1, 0); }, readable);
+    check([&] { return sceKernelPwrite(descriptor, &byte, 0, 0); }, writable);
+    check([&] { return sceKernelPwritev(descriptor, &empty, 1, 0); }, writable);
+}
+
+void CheckAccessModeOfEmptyTransfers() {
+    const int created = sceKernelOpen("modes.bin", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_TRUNC, 0644);
+    CHECK(created >= 0);
+    CHECK(sceKernelWrite(created, "modes", 5) == 5);
+    CHECK(sceKernelClose(created) == 0);
+    for (const char* path : {"modes.bin", "/dev/null"}) {
+        for (const int flags : {SCE_KERNEL_O_RDONLY, SCE_KERNEL_O_WRONLY, SCE_KERNEL_O_RDWR, SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_APPEND, SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_APPEND}) {
+            const int descriptor = sceKernelOpen(path, flags, 0);
+            CHECK(descriptor >= 0);
+            const int access = flags & SCE_KERNEL_O_ACCMODE;
+            CheckEmptyTransfers(descriptor, access != SCE_KERNEL_O_WRONLY, access != SCE_KERNEL_O_RDONLY, true);
+            char byte = 0;
+            if (access == SCE_KERNEL_O_WRONLY) CHECK_FAIL(sceKernelPread(descriptor, &byte, 1, 0), GuestEbadf);
+            if (access == SCE_KERNEL_O_RDONLY) CHECK_FAIL(sceKernelPwrite(descriptor, &byte, 1, 0), GuestEbadf);
+            CHECK(sceKernelClose(descriptor) == 0);
+        }
+    }
+    CHECK(sceKernelUnlink("modes.bin") == 0);
+
+    const int random = sceKernelOpen("/dev/urandom", SCE_KERNEL_O_RDONLY, 0);
+    CHECK(random >= 0);
+    CheckEmptyTransfers(random, true, false, true);
+    CHECK(sceKernelClose(random) == 0);
+
+    int ends[2] = {-1, -1};
+    CHECK(pipe_nid_postfix(ends) == 0);
+    CheckEmptyTransfers(ends[0], true, false, false);
+    CheckEmptyTransfers(ends[1], false, true, false);
+    CHECK(sceKernelClose(ends[0]) == 0);
+    CHECK(sceKernelClose(ends[1]) == 0);
+}
+
 }
 
 int main() {
     ScopedTempDirectory sandbox;
+    CheckAccessModeOfEmptyTransfers();
 
     *__error_nid_postfix() = SentinelErrno;
     CHECK(sceKernelMkdir("dir", 0777) == 0);
