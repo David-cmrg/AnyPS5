@@ -579,6 +579,57 @@ bool switchDispatch(const std::vector<std::uint8_t>& seg, const std::vector<Insn
     return false;
 }
 
+bool usesRedZoneThroughLateFrame(const std::vector<std::uint8_t>& seg, const std::vector<Insn>& body) {
+    struct State {
+        std::int64_t Depth;
+        std::optional<std::int64_t> Frame;
+    };
+    std::map<std::size_t, std::size_t> index;
+    for (std::size_t k = 0; k < body.size(); ++k) index.emplace(body[k].Offset, k);
+    std::vector<std::optional<State>> states(body.size());
+    std::optional<std::int64_t> lateFrame;
+    std::int64_t deepest = 0;
+    std::vector<std::size_t> work{0};
+    states[0] = State{0, std::nullopt};
+    const auto reach = [&](const std::size_t k, const State& state) {
+        if (states[k]) return;
+        states[k] = state;
+        work.push_back(k);
+    };
+    while (!work.empty()) {
+        const auto k = work.back();
+        work.pop_back();
+        const auto& insn = body[k];
+        const auto* code = seg.data() + insn.Offset;
+        auto state = *states[k];
+        const auto move = quadRegisterMove(code, insn);
+        const auto popped = poppedRegister(code, insn);
+        if (pushOpcode(insn) && pushesOrPops(code, insn)) state.Depth += 8;
+        else if (popped) state.Depth -= 8;
+        else if (const auto adjustment = rspAdjustment(code, insn)) state.Depth -= *adjustment;
+        if (move && move->Destination == kRegRbp) state.Frame = move->Source == kRegRsp ? std::optional(state.Depth) : std::nullopt;
+        if (move && move->Destination == kRegRsp && move->Source == kRegRbp && state.Frame) state.Depth = *state.Frame;
+        if (popped && *popped == kRegRbp) state.Frame.reset();
+        if (state.Frame) lateFrame = state.Frame;
+        deepest = std::max(deepest, state.Depth);
+        const auto flow = insn.Info.FlowKind;
+        if (flow == ControlFlowKind::Return || flow == ControlFlowKind::IndirectJump) continue;
+        if ((flow == ControlFlowKind::UnconditionalJump || flow == ControlFlowKind::ConditionalBranch) && insn.Info.HasBranchTarget && !insn.Info.HasRipRelativeDisp) {
+            const auto target = static_cast<std::int64_t>(insn.Offset + insn.Length) + insn.Info.BranchDisp;
+            if (target >= 0)
+                if (const auto found = index.find(static_cast<std::size_t>(target)); found != index.end()) reach(found->second, state);
+        }
+        if (flow != ControlFlowKind::UnconditionalJump && k + 1 < body.size()) reach(k + 1, state);
+    }
+    for (std::size_t k = 0; k < body.size(); ++k) {
+        const auto use = memoryUse(seg.data() + body[k].Offset, body[k]);
+        if (!use.RbpBased) continue;
+        const auto frame = states[k] ? states[k]->Frame : lateFrame;
+        if (frame && use.RbpDisp - *frame < -(states[k] ? states[k]->Depth : deepest)) return true;
+    }
+    return false;
+}
+
 std::optional<TrampolineSite> relocateLeaf(
     const std::vector<std::uint8_t>& seg,
     const Domain::ProgramHeader& ph,
@@ -1470,11 +1521,13 @@ void frameSegment(
                 if (body[k].Info.FlowKind == ControlFlowKind::Return)
                     if (const auto q = popsBefore(k); q && *q > p && rspAdjustment(at(*q - 1), body[*q - 1]) == allocation) frees.insert(*q - 1);
 
+        const bool lateFrame = !tooShort && !rbpPrologue && usesRedZoneThroughLateFrame(seg, body);
+
         enum class Outcome { NotRedZoneLeaf, Skipped, Framed };
         const auto attempt = [&](const bool callMode, const char*& reasonOut) -> Outcome {
             bool leaf = true;
-            bool redZone = false;
-            const char* reason = nullptr;
+            bool redZone = lateFrame;
+            const char* reason = lateFrame ? "frame pointer set after the prologue" : nullptr;
             std::vector<ExitSite> exits;
             std::map<std::size_t, std::pair<std::size_t, std::vector<std::uint8_t>>> moves;
             std::vector<std::size_t> stubbed;

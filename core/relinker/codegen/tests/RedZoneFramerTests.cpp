@@ -1680,6 +1680,36 @@ void skipsLeavesThatCodeInADataRangeBranchesInto() {
     require(sites.empty() && displacements.empty() && report.Skipped.at("branch into an exit") == 1, "a leaf whose exit a jmp inside a data range reaches was framed");
 }
 
+void findsLeavesWhoseFramePointerIsSetAfterOtherInstructions() {
+    const std::vector<std::uint8_t> delayed{0x55, 0x31, 0xc0, 0x48, 0x89, 0xe5, 0x48, 0x89, 0x7d, 0xf8, 0x48, 0x8b, 0x45, 0xf8, 0x5d, 0xc3};
+    const std::vector<std::uint8_t> afterBranch{0x55, 0x85, 0xff, 0x74, 0x0b, 0x48, 0x89, 0xe5, 0x48, 0x89, 0x7d, 0xf0, 0x48, 0x8b, 0x45, 0xf0, 0x5d, 0xc3};
+    const std::vector<std::vector<std::uint8_t>> variants{delayed, afterBranch};
+    for (const auto& code : variants) {
+        const auto input = image({code});
+        Codegen::RedZoneFrameReport plain;
+        std::vector<Codegen::RedZoneDisplacement> untouched;
+        const auto unframed = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, plain, untouched);
+        require(unframed.empty() && untouched.empty() && plain.RedZoneFunctions == 1 && plain.Skipped.at("frame pointer set after the prologue") == 1, "a leaf that sets its frame pointer after other instructions was not reported as a red-zone leaf");
+        const Codegen::RedZoneStoreGuards guards{input.segments};
+        Codegen::RedZoneFrameReport report;
+        std::vector<Codegen::RedZoneDisplacement> displacements;
+        const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, true, {}, &guards);
+        const bool relocated = &code == &variants.front();
+        require(sites.size() == 1 && report.Skipped.empty() && report.Relocated == (relocated ? 1 : 0) && report.Guarded == (relocated ? 0 : 1), "a leaf that sets its frame pointer after other instructions kept its red zone");
+    }
+}
+
+void ignoresFramePointersThatStayAboveRsp() {
+    const std::vector<std::uint8_t> pushedSlot{0x55, 0x31, 0xc0, 0x48, 0x89, 0xe5, 0x53, 0x48, 0x8b, 0x45, 0xf8, 0x5b, 0x5d, 0xc3};
+    const std::vector<std::uint8_t> argumentPointer{0x55, 0x48, 0x89, 0xfd, 0x48, 0x89, 0x45, 0xf0, 0x5d, 0xc3};
+    const std::vector<std::uint8_t> restored{0x55, 0x31, 0xc0, 0x48, 0x89, 0xe5, 0x5d, 0x48, 0x8b, 0x45, 0xf0, 0xc3};
+    const auto input = image({pushedSlot, argumentPointer, restored});
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, true);
+    require(sites.empty() && report.Functions == 3 && report.RedZoneFunctions == 0, "an rbp operand that is not below rsp was taken for a red-zone access");
+}
+
 }
 
 const std::vector<std::uint8_t> ShrinkWrappedStore{
@@ -2863,6 +2893,8 @@ void refusesRipRelativeIndirectJumpWidening() {
 int main() {
     try {
         framesRedZoneLeaf();
+        findsLeavesWhoseFramePointerIsSetAfterOtherInstructions();
+        ignoresFramePointersThatStayAboveRsp();
         leavesOtherFunctions();
         skipsSitesTakenByOtherStubs();
         framesLeafWithoutFramePointer();
