@@ -63,6 +63,13 @@ void OpenAndUnlink() {
     Check(!std::filesystem::exists("missing-create") && !std::filesystem::exists("missing-create-exclusive"));
     Check(sceKernelOpen("loop/", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT, 0644) == SceEloop);
     Check(PosixFails(open_nid_postfix("loop/", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT, 0644), GuestEloop));
+    for (const char* mode : {"w", "a", "wx"}) {
+        *__error_nid_postfix() = 0;
+        Check(fopen_nid_postfix("loop/", mode) == nullptr && *__error_nid_postfix() == GuestEloop);
+        *__error_nid_postfix() = 0;
+        Check(fopen_nid_postfix((LongName + "/").c_str(), mode) == nullptr && *__error_nid_postfix() == GuestEnametoolong);
+    }
+    *__error_nid_postfix() = 0;
     Check(PosixFails(open_nid_postfix("loop", SCE_KERNEL_O_RDONLY, 0), GuestEloop));
     Check(PosixFails(open_nid_postfix(LongName.c_str(), SCE_KERNEL_O_RDONLY, 0), GuestEnametoolong));
     Check(sceKernelUnlink(LongName.c_str()) == SceEnametoolong);

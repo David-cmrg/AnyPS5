@@ -407,7 +407,8 @@ static int TrailingSlashCreationError(const std::filesystem::path& native, int f
     std::error_code error;
     const auto status = std::filesystem::status(native, error);
     if (error) return FilesystemError(error);
-    return status.type() == std::filesystem::file_type::not_found ? 2 : 0;
+    if (status.type() == std::filesystem::file_type::not_found) return 2;
+    return (flags & SCE_KERNEL_O_EXCL) != 0 && std::filesystem::is_directory(status) ? 17 : 0;
 }
 
 #ifdef _WIN32

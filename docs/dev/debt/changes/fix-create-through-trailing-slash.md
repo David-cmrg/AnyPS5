@@ -1,0 +1,5 @@
+# libkernel
+
+## change [Trailing-slash file creation]
+
+- [Trailing-slash file creation](../../../core/libs/prx/libkernel/File/src/Open.cpp) (libkernel) - lookup and native open are separate, so a concurrent change can alter the error. For `O_CREAT` with a trailing separator, Linux and macOS correct a host `EISDIR` or `EINVAL` from a lookup after the open. Windows looks the name up before `CreateFileW`, which on Windows 11 build 26300 opens a regular file through a trailing separator, so a directory replaced by a file in between is opened. A creating [`fopen` or `freopen`](../../../core/libs/prx/libc/src/FileAndHeap.cpp) looks it up before the open. The errors follow FreeBSD 11.4: `ENOENT` for a [missing name](https://github.com/freebsd/freebsd-src/blob/8c639945a44588f6cfdddfb057bb5aad88735da0/sys/kern/vfs_lookup.c#L947-L951), `ENOTDIR` for a file, `EISDIR` for a directory and [`EEXIST` for a directory with `O_EXCL`](https://github.com/freebsd/freebsd-src/blob/release/11.4.0/sys/kern/vfs_vnops.c#L262-L269). Not measured on a PS5.

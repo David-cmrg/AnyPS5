@@ -188,6 +188,27 @@ static void TestParentTraversal() {
             Require(open_nid_postfix(name, SCE_KERNEL_O_WRONLY | create, 0600) == -1 && *__error_nid_postfix() == 2);
         }
     }
+    const auto directoryName = "/parent-test-mount/" + std::filesystem::path(directory).filename().string();
+    const auto checkCreatingStreams = [&](const std::string& name, int error, int exclusiveError) {
+        for (const char* mode : {"w", "w+", "a", "a+", "wx"}) {
+            const int expected = std::string(mode) == "wx" ? exclusiveError : error;
+            Require(fopen_nid_postfix(name.c_str(), mode) == nullptr && *__error_nid_postfix() == expected);
+            auto* stream = fopen_nid_postfix(present.c_str(), "rb");
+            Require(stream != nullptr);
+            const int descriptor = stream->GuestState().descriptor;
+            Require(freopen_nid_postfix(name.c_str(), mode, stream) == nullptr && *__error_nid_postfix() == expected);
+            Require(!DescriptorIsOpen_nid_no_patch(descriptor));
+        }
+    };
+    for (const char* separators : {"/", "//"}) {
+        checkCreatingStreams("/parent-test-mount/missing-create" + std::string(separators), 2, 2);
+        checkCreatingStreams("/parent-test-mount/missing-create/child" + std::string(separators), 2, 2);
+        checkCreatingStreams("/parent-test-mount/present.txt" + std::string(separators), 20, 20);
+        checkCreatingStreams("/parent-test-mount/present.txt/child" + std::string(separators), 20, 20);
+        checkCreatingStreams(directoryName + separators, 21, 17);
+        Require(sceKernelOpen((directoryName + separators).c_str(), SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT, 0600) == SCE_KERNEL_ERROR_EISDIR);
+        Require(sceKernelOpen((directoryName + separators).c_str(), SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL, 0600) == SCE_KERNEL_ERROR_EEXIST);
+    }
     Require(!std::filesystem::exists(root / "missing-create"));
 #ifdef _WIN32
     const auto nativeRoot = std::filesystem::absolute(root).generic_string();

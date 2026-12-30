@@ -517,6 +517,22 @@ static int OpenFailure(const std::filesystem::path& path, bool writes, int hostE
     return writes && error == 13 && std::filesystem::is_directory(path, status) ? 21 : error;
 }
 
+static int CreationThroughSeparatorError(const std::filesystem::path& path, const GuestFileMode& mode) {
+    if (mode.native.front() == 'r' || path.has_filename() || !path.has_relative_path()) return 0;
+    auto target = path;
+    while (!target.has_filename() && target.has_relative_path()) target = target.parent_path();
+    std::error_code error;
+#ifdef _WIN32
+    const auto verbatim = NativeVerbatimPath_nid_no_patch(target, error);
+    if (!error) target = verbatim;
+#endif
+    const auto status = std::filesystem::status(target, error);
+    if (status.type() == std::filesystem::file_type::not_found) return NotFoundError_nid_no_patch(path);
+    if (error) return FilesystemError(error);
+    if (!std::filesystem::is_directory(status)) return 20;
+    return mode.exclusive ? 17 : 21;
+}
+
 static void* (*g_beginClosingDescriptor)(int) = nullptr;
 static void (*g_endClosingDescriptor)(void*) = nullptr;
 
@@ -712,6 +728,7 @@ FileStream* APS5_VABI freopen_nid_postfix(const char* filename, const char* mode
         else {
             openError = *filename ? ResolvePathError_nid_no_patch(filename, path, false, true) : 2;
             if (!openError) openError = ArchivedOpenError(path, *parsed);
+            if (!openError) openError = CreationThroughSeparatorError(path, *parsed);
         }
         if (openError) {
             if (stream->IsHostStandard()) stream->Detach();
@@ -862,6 +879,7 @@ FileStream* APS5_VABI fopen_nid_no_patch(const char* filename, const char* mode)
     if (const auto archived = OpenArchivedStream(fpath, *parsed)) return *archived;
     if (parsed->native.front() != 'r' && !nullDevice)
         if (const int error = AppArchiveCreateError_nid_no_patch(fpath)) { errno = error; return nullptr; }
+    if (const int error = CreationThroughSeparatorError(fpath, *parsed)) { errno = error; return nullptr; }
     std::unique_ptr<std::FILE, int (*)(std::FILE*)> handle(OpenNative(fpath, parsed->native), std::fclose);
     if (!handle) {
         const int hostError = errno;
