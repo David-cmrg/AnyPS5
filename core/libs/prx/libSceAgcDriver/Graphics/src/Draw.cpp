@@ -3305,7 +3305,7 @@ ResolvedResources resolveDrawResources(const Context& context, const State& stat
                 if (cached->SpaceHeld()) {
                     inUse = true;
                     reuse = AddressDrawReuse::InUse;
-                } else if (!cached->RetakeSpace() && !rebaseSpace(*cached)) {
+                } else if (!cached->RetakeSpace(shaders) && !rebaseSpace(*cached)) {
                     reuse = AddressDrawReuse::SpaceChanged;
                 } else {
                     heldSpace.reset(cached.get());

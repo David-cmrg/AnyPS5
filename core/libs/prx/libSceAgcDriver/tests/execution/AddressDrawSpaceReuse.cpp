@@ -857,6 +857,25 @@ void PendingImageVertices(Scene& scene) {
     scene.Fetch(0);
 }
 
+void PendingImageConstant(Scene& scene) {
+    constexpr std::uint8_t Before = 60;
+    constexpr std::uint8_t After = 255;
+    constexpr std::size_t Slot = 3 * sizeof(float);
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{scene.spare.Address(), scene.spare.Address(sizeof(Triangle))}}};
+    std::memset(scene.spare.Data(), 0, sizeof(Triangle));
+    scene.Store(scene.spare, Slot, Before);
+    scene.Point(scene.spare.Address(Slot));
+    Require(scene.DrawnColor() == Before && scene.DrawnColor() == Before, "address draw space reuse: the draws before the image store did not read the guest constant");
+    StoreTriangleImage(scene, scene.spare.Address());
+    Require(AgcDriver::Graphics::StorageTexture::AnyPendingOverlaps(range), "address draw space reuse: the image store over the constant left no pending result");
+    const Outcomes outcomes;
+    const auto color = scene.DrawnColor();
+    RequireReused(outcomes, 1, "a draw whose constant lies under a pending storage image");
+    Require(color == After, "address draw space reuse: a draw whose constant lies under a pending storage image read " + std::to_string(color) + " instead of " + std::to_string(After));
+    scene.Point(scene.constants.Address());
+    scene.Wait();
+}
+
 void PendingLabelConstant(Scene& scene) {
     using AgcDriver::Graphics::Recorder;
     constexpr std::uint8_t Before = 80;
@@ -1416,7 +1435,7 @@ struct NamedCase {
     Case run;
 };
 
-constexpr std::array<NamedCase, 23> DefaultCases{{
+constexpr std::array<NamedCase, 24> DefaultCases{{
     {"unchanged", UnchangedInputs},
     {"cpu-write", CpuWrite},
     {"idle-free", IdleFree},
@@ -1429,6 +1448,7 @@ constexpr std::array<NamedCase, 23> DefaultCases{{
     {"counters", Counters},
     {"pending-snapshot-write", PendingSnapshotWrite},
     {"pending-image-vertices", PendingImageVertices},
+    {"pending-image-constant", PendingImageConstant},
     {"pending-label-constant", PendingLabelConstant},
     {"pending-depth-expand", PendingDepthExpand},
     {"ring-same-constants", RingSameConstants},

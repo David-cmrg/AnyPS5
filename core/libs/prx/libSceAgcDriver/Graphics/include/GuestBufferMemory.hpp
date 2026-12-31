@@ -530,6 +530,7 @@ public:
     bool WasEvicted(std::uint64_t address) const;
     void RecordEvicted(std::uint64_t address);
     void AllowAddressStores() { addressStores = true; }
+    void SetAddressBases(std::vector<std::uint64_t> bases) { addressBases = std::move(bases); }
     bool AllowsAddressStores() const { return addressStores; }
     void AllowShadowOverlay() { shadowOverlayAllowed = true; }
     bool HasShadowOverlays() const { return !shadowOverlays.empty(); }
@@ -748,6 +749,8 @@ private:
     // How [begin, end) lies against the space's base regions.
     enum class BaseOverlap { None, Inside, Partial };
     BaseOverlap baseOverlap(std::uint64_t begin, std::uint64_t end, const Region** owner) const;
+    bool servedByMirror(std::uint64_t address) const;
+    void storeUnderAddressBases();
     // Copies the space's base regions into this build's own regions (today's per-build form) and
     // drops the space: for a region that partially overlaps a base region, and for a build whose
     // imports changed under the space (`resolve`: the direct regions are re-resolved by UploadFinish).
@@ -868,6 +871,7 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> writes;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> fillTargets;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> reads;
+    std::vector<std::uint64_t> addressBases;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> readsOverBase;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> servedInsideBase;
     std::vector<std::pair<std::uint64_t, std::vector<std::byte>>> heapReferences;

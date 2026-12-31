@@ -9,6 +9,7 @@
 #include <optional>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <tuple>
@@ -368,6 +369,31 @@ bool SpirvFaultReportOnly(std::span<const std::uint32_t> words, std::uint32_t se
     return reportOnly;
 }
 
+std::vector<std::uint64_t> ShaderResources::addressBases(std::span<const CompiledShader> shaders) {
+    std::vector<std::uint64_t> result;
+    for (const auto& shader : shaders) {
+        if (shader.program == nullptr) continue;
+        const auto& program = *shader.program;
+        const auto word = [&](const ShaderRecompiler::AddressBaseWord& source) -> std::optional<std::uint32_t> {
+            const auto role = source.source == ShaderRecompiler::AddressBaseSource::ShaderData ? ShaderRecompiler::DescriptorRole::ShaderData : ShaderRecompiler::DescriptorRole::FlattenedSrt;
+            const auto binding = std::find_if(program.bindings.begin(), program.bindings.end(), [&](const ShaderRecompiler::DescriptorBinding& candidate) { return candidate.role == role; });
+            if (binding != program.bindings.end()) return source.index < binding->guestDescriptor.size() ? std::optional(binding->guestDescriptor[source.index]) : std::nullopt;
+            if (role != ShaderRecompiler::DescriptorRole::ShaderData || (source.index + std::size_t{1}) * sizeof(std::uint32_t) > program.pushConstants.size()) return std::nullopt;
+            std::uint32_t value = 0;
+            std::memcpy(&value, program.pushConstants.data() + source.index * sizeof(value), sizeof(value));
+            return value;
+        };
+        for (const auto& base : program.addressBases) {
+            const auto low = word(base.low);
+            const auto high = word(base.high);
+            if (!low || !high) continue;
+            const auto address = std::uint64_t{*low} | (std::uint64_t{*high} << 32u);
+            if (address != 0 && std::find(result.begin(), result.end(), address) == result.end()) result.push_back(address);
+        }
+    }
+    return result;
+}
+
 bool ShaderResources::prepareAddressBindings(std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, bool cachedOnly) {
     static const bool loopGuarded = std::getenv("APS5_LOOP_GUARD") != nullptr;
     for (const auto& shader : shaders) {
@@ -410,6 +436,7 @@ bool ShaderResources::prepareAddressBindings(std::span<const CompiledShader> sha
             guestMemory.AcquireRegistered();
         }
         if (!bdaReadOnly) guestMemory.AllowAddressStores();
+        guestMemory.SetAddressBases(addressBases(shaders));
         static const bool noShadowOverlay = std::getenv("APS5_NO_BDA_SHADOW_OVERLAY") != nullptr;
         if (!noShadowOverlay && context.bufferDeviceAddress) guestMemory.AllowShadowOverlay();
         const auto snapshotsStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};

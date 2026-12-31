@@ -286,8 +286,7 @@ void TargetReadAsWhenSplit(const GuestBlock& vertices, const GuestBlock& target,
     const unsigned red = target.Bytes(ColorOffset)[0];
     const auto what = std::string(linear ? "linear" : "tiled") + " target" + (split ? " with APS5_NO_ADDRESS_READ_PASSES=1" : "");
     std::printf("%s: a draw reading through the table the target the previous draw rendered read %s (red byte %u), %s\n", what.c_str(), red == 255u ? "that draw's color" : "the bytes before it", red, Counts(before, after).c_str());
-    Expect(red == (linear ? 255u : 0u), what + ": a draw reading through the table the target the previous draw rendered read " + (red == 255u ? "that draw's color" : "the bytes before it") + "; whether or not the pass breaks between them, it reads " + (linear ? "that draw's color (stored back after the draw)" : "the bytes before it (no write-back between them)"));
-    if (!linear && !split) Expect(after.passesContinued - before.passesContinued == 1, what + ": the reading draw did not continue the rendering draw's pass, so the case does not test it: " + Counts(before, after));
+    Expect(red == 255u, what + ": a draw reading through the table the target the previous draw rendered read the bytes before it; whether or not the pass breaks between them, it reads that draw's color (stored back after the draw or, for a tiled target that holds the shader's pointer, before the reading draw)");
 }
 
 void TargetReadSynchronously(const GuestBlock& vertices, const GuestBlock& target, const GuestBlock& unmapped) {

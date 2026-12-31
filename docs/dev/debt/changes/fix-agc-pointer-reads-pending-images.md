@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## change [Pending storage-image results under the heaps of an address-based build]
+
+- [Pending storage-image results under the heaps of an address-based build](../../../core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp) (libSceAgcDriver): such a build stores the results pending under its V#s, read or written, and, in heaps bound in place, those of every image that contains one of the shader's pointers, before the GPU reads them. Only pointers whose two words come straight from user data or the resource table are known. The registered heaps it maps are otherwise bound whole in place without storing the results pending elsewhere in them, as those heaps hold every pending image: a read through a pointer that the shader computes or loads itself, or that starts outside the image, gets the import's older bytes. Only the plane of an out-of-place DB expand is stored ahead of every such build (`StoreDepthExpandWrites`). `APS5_BDA_FLUSH=1` stores the results pending in every heap the build maps.

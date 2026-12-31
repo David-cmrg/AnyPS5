@@ -6820,6 +6820,22 @@ bool StorageTexture::FlushPendingForGpuAccess(std::uint64_t address, std::size_t
     return flushPending(address, bytes, nullptr, reason, PublishScope::Whole, nullptr, false, VK_NULL_HANDLE, true);
 }
 
+void StorageTexture::FlushPendingContaining(std::uint64_t address, const char* reason) {
+    std::vector<std::pair<std::uint64_t, std::size_t>> images;
+    {
+        auto& pending = Pending();
+        if (pending.textures.SurelyClear(address, 1)) return;
+        std::lock_guard lock(pending.mutex);
+        if (!pending.textures.MayOverlap(address, 1)) return;
+        const auto collect = [&](const StorageTexture* texture) {
+            if (texture->overlaps(address, 1)) images.emplace_back(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes));
+        };
+        std::ranges::for_each(pending.textures, collect);
+        std::ranges::for_each(pending.flushing, collect);
+    }
+    for (const auto& [begin, bytes] : images) FlushPendingForGpuAccess(begin, bytes, reason);
+}
+
 bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, const StorageTexture* except, const char* reason, PublishScope scope, bool* published, bool waited, VkDevice device) {
     return flushPending(address, bytes, except, reason, scope, published, waited, device, false);
 }

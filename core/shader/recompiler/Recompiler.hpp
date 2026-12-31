@@ -1155,6 +1155,22 @@ struct VertexInputPatch {
     bool operator==(const VertexInputPatch& other) const = default;
 };
 
+enum class AddressBaseSource : std::uint32_t { ShaderData, FlattenedSrt };
+
+struct AddressBaseWord {
+    AddressBaseSource source = AddressBaseSource::ShaderData;
+    std::uint32_t index = 0;
+
+    bool operator==(const AddressBaseWord& other) const = default;
+};
+
+struct AddressBase {
+    AddressBaseWord low;
+    AddressBaseWord high;
+
+    bool operator==(const AddressBase& other) const = default;
+};
+
 struct CompiledShaderArtifact {
     std::vector<VertexInputPatch> vertexInputPatches;
     SharedSpirv spirv;
@@ -1193,6 +1209,7 @@ struct CompiledShaderArtifact {
     std::optional<MeshBarycentricLayout> meshBarycentrics;
     std::uint32_t meshLayerLocation = 0xffffffffu;
     std::vector<std::uint32_t> stencilReferences;
+    std::vector<AddressBase> addressBases;
     bool stencilReplaySafe = false;
     bool stencilAttachmentExport = false;
     bool bdaWrites = false;

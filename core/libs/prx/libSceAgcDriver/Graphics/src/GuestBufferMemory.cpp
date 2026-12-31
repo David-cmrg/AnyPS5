@@ -7701,6 +7701,24 @@ GuestBufferMemory::BaseOverlap GuestBufferMemory::baseOverlap(std::uint64_t begi
     return found != base.end() && found->begin < end ? BaseOverlap::Partial : BaseOverlap::None;
 }
 
+bool GuestBufferMemory::servedByMirror(std::uint64_t address) const {
+    const Region* owner = nullptr;
+    if (baseOverlap(address, address + 1, &owner) == BaseOverlap::Inside) return owner->mirror != nullptr;
+    bool mirrored = false;
+    for (const auto& region : regions) {
+        if (address < region.begin || address >= region.end) continue;
+        if (region.mirror == nullptr) return false;
+        mirrored = true;
+    }
+    return mirrored;
+}
+
+void GuestBufferMemory::storeUnderAddressBases() {
+    for (const auto address : addressBases) {
+        if (!servedByMirror(address)) StorageTexture::FlushPendingContaining(address, "shader pointer");
+    }
+}
+
 void GuestBufferMemory::dissolveSpace(bool resolve) {
     Require(space != nullptr, "no address space to dissolve");
     std::vector<Region> merged;
@@ -8208,6 +8226,7 @@ bool GuestBufferMemory::takeSpace(std::shared_ptr<const AddressSpace> current) {
     StoreDepthExpandWrites(context);
     completeSpaceWrites();
     for (const auto& [begin, end] : reads) StorageTexture::FlushPendingForGpuAccess(begin, static_cast<std::size_t>(end - begin), "imported buffer region");
+    storeUnderAddressBases();
     if (!space->base.empty()) {
         const auto begin = space->base.front().begin;
         StorageTexture::PublishShadowsOnly(begin, static_cast<std::size_t>(space->base.back().end - begin), PublishScope::Whole, "address-based heaps");
@@ -9478,6 +9497,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     for (const auto& [begin, end] : writes) StorageTexture::FlushPendingForGpuAccess(begin, static_cast<std::size_t>(end - begin), "written buffer range");
     if (addressable) {
         for (const auto& [begin, end] : reads) StorageTexture::FlushPendingForGpuAccess(begin, static_cast<std::size_t>(end - begin), "imported buffer region");
+        storeUnderAddressBases();
     }
     if (context.hostImportAlignment != 0) {
         auto& state = Imports();
@@ -9652,8 +9672,8 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
         if (region.direct != nullptr) {
             // The GPU reads this range in place, so storage results pending in it must be stored first
             // (outside the import lock: the store may import memory itself). The whole registered heaps
-            // an address-based shader maps are exempt (they hold every pending image, and such shaders
-            // do not read texture memory through pointers); APS5_BDA_FLUSH=1 flushes for them too.
+            // an address-based shader maps are exempt (they hold every pending image, and those under
+            // the shader's known pointers were stored above); APS5_BDA_FLUSH=1 flushes for them too.
             static const bool bdaFlush = std::getenv("APS5_BDA_FLUSH") != nullptr;
             if (!(addressable && region.hostBacked) || bdaFlush) {
                 StorageTexture::FlushPendingForGpuAccess(region.begin, static_cast<std::size_t>(bytes), "imported buffer region");

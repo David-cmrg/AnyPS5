@@ -468,7 +468,10 @@ public:
     bool SpaceReuse() const { return spaceReuse; }
     static bool SpaceReuseDisabled();
     bool BdaReadOnly() const { return usesBda && bdaReadOnly; }
-    bool RetakeSpace() { return guestMemory.RetakeSpace(); }
+    bool RetakeSpace(std::span<const CompiledShader> shaders) {
+        guestMemory.SetAddressBases(addressBases(shaders));
+        return guestMemory.RetakeSpace();
+    }
     bool RebaseSpace();
     bool TakeSpaceRebased() { return std::exchange(spaceRebased, false); }
     static std::uint64_t DrawSetWrites();
@@ -796,6 +799,7 @@ private:
     void forgetDeferredInputs();
     void release() noexcept;
     bool prepareAddressBindings(std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, bool cachedOnly = false);
+    static std::vector<std::uint64_t> addressBases(std::span<const CompiledShader> shaders);
     VkDescriptorBufferInfo descriptor(Allocation& allocation);
     VkDescriptorBufferInfo wholeDwordRange(VkDescriptorBufferInfo info, bool written) const;
     void noteReusable();

@@ -57,6 +57,7 @@ constexpr std::uint32_t Overwritten = 0x22222222u;
 constexpr std::uint32_t Restored = 0x33333333u;
 constexpr std::size_t OverwrittenDword = 0x100u / 4u;
 constexpr std::size_t FarDword = 100u * Width;
+constexpr std::uint32_t PointerBefore = 0x100u;
 constexpr std::uint32_t Filled = 0x33333333u;
 constexpr std::size_t FillBytes = 4096u;
 constexpr std::size_t FillPast = 0x10000u;
@@ -66,7 +67,7 @@ constexpr std::uint32_t SlabWord = 0x5ad0beefu;
 
 alignas(256) constexpr std::array<std::uint32_t, 11> StoreImageCode{0x7e000280u, 0x7e020280u, 0x7e0402ffu, Stored, 0xf0200108u, 0x00010200u, 0x7e0202ffu, 0x00000064u, 0xf0200108u, 0x00010200u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 11> RestoreImageCode{0x7e000280u, 0x7e020280u, 0x7e0402ffu, Restored, 0xf0200108u, 0x00010200u, 0x7e0202ffu, 0x00000064u, 0xf0200108u, 0x00010200u, 0xbf810000u};
-alignas(256) constexpr std::array<std::uint32_t, 7> StoreGlobalCode{0x7e000208u, 0x7e020209u, 0x7e0402ffu, Overwritten, 0xdc708100u, 0x007d0200u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 7> StoreGlobalCode{0x7e000208u, 0x7e020209u, 0x7e0402ffu, Overwritten, 0xdc708000u | (PointerBefore + OverwrittenDword * 4u), 0x007d0200u, 0xbf810000u};
 
 class GuestBlock {
 public:
@@ -332,7 +333,7 @@ void Run(AgcDriver::VulkanDevice& device, const GuestBlock& guest, std::size_t o
     const auto image = guest.Address() + offset;
     const auto target = device.Target();
     const auto storeImage = Compile(StoreImageCode, ImageUserData(image), target);
-    const auto storeGlobal = Compile(StoreGlobalCode, GlobalUserData(image), target);
+    const auto storeGlobal = Compile(StoreGlobalCode, GlobalUserData(image - PointerBefore), target);
     device.Dispatch(storeImage, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(StoreImageCode.data()));
     device.Dispatch(storeGlobal, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(StoreGlobalCode.data()));
     if (submit) {

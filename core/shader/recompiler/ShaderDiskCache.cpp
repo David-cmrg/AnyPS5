@@ -99,10 +99,10 @@ std::filesystem::path ShaderCacheDirectory() {
 namespace ShaderRecompiler::ShaderDiskCache {
 
 #if defined(__linux__) && defined(__x86_64__) && defined(__GLIBCXX__)
-static_assert(sizeof(CompiledShaderArtifact) == 344, "CompiledShaderArtifact changed: update the artifact encoder");
+static_assert(sizeof(CompiledShaderArtifact) == 368, "CompiledShaderArtifact changed: update the artifact encoder");
 static_assert(sizeof(ShaderInvocation) == 272, "ShaderInvocation changed: update the invocation encoder");
 #if defined(__cpp_lib_atomic_shared_ptr)
-static_assert(sizeof(RecompileResult) == 688, "RecompileResult changed: update EncodeResult and DecodeResult");
+static_assert(sizeof(RecompileResult) == 712, "RecompileResult changed: update EncodeResult and DecodeResult");
 #endif
 static_assert(sizeof(DescriptorBinding) == 1184, "DescriptorBinding changed: update the binding encoder");
 static_assert(sizeof(VertexAttribute) == 32, "VertexAttribute changed: update the attribute encoder");
@@ -557,6 +557,7 @@ constexpr auto lastEnum(IrShaderStage) { return IrShaderStage::TessellationEvalu
 constexpr auto lastEnum(ResourceKind) { return ResourceKind::Sampler; }
 constexpr auto lastEnum(UniformFillKind) { return UniformFillKind::Image; }
 constexpr auto lastEnum(SpirvCodec) { return SpirvCodec::Zstd; }
+constexpr auto lastEnum(AddressBaseSource) { return AddressBaseSource::FlattenedSrt; }
 
 template<typename TValue>
 constexpr bool validEnum(std::uint32_t raw, TValue value) {
@@ -913,6 +914,12 @@ void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result, bool c
     writer.Value(result.stencilReplaySafe);
     writer.Value(result.stencilAttachmentExport);
     writer.Value(result.bdaWrites);
+    writer.List(result.addressBases, [](Writer& out, const AddressBase& base) {
+        for (const auto& word : {base.low, base.high}) {
+            out.Value(word.source);
+            out.Value(word.index);
+        }
+    });
     writer.Value(result.layerReplaySafe);
     writer.Value(result.stencilReferenceDword);
     writer.Value(result.bindlessHeap);
@@ -995,6 +1002,12 @@ void decodeArtifact(Reader& reader, CompiledShaderArtifact& result) {
     reader.Value(result.stencilReplaySafe);
     reader.Value(result.stencilAttachmentExport);
     reader.Value(result.bdaWrites);
+    reader.List(result.addressBases, 16, [](Reader& in, AddressBase& base) {
+        for (auto* word : {&base.low, &base.high}) {
+            in.Value(word->source);
+            in.Value(word->index);
+        }
+    });
     reader.Value(result.layerReplaySafe);
     reader.Value(result.stencilReferenceDword);
     reader.Value(result.bindlessHeap);

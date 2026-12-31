@@ -202,6 +202,7 @@ void requireSameArtifact(const CompiledShaderArtifact& left, const CompiledShade
     require(left.stencilReplaySafe == right.stencilReplaySafe, prefix + "stencil replay proof differs");
     require(left.stencilAttachmentExport == right.stencilAttachmentExport, prefix + "stencil attachment mode differs");
     require(left.bdaWrites == right.bdaWrites, prefix + "BDA write flag differs");
+    require(left.addressBases == right.addressBases, prefix + "shader pointer bases differ");
     require(left.layerReplaySafe == right.layerReplaySafe, prefix + "layer replay proof differs");
     require(left.stencilReferenceDword == right.stencilReferenceDword, prefix + "stencil replay push offset differs");
     require(left.fragmentParameters.size() == right.fragmentParameters.size(), prefix + "fragment parameter count differs");
@@ -334,6 +335,7 @@ RecompileResult sampleResult() {
     result.stencilReplaySafe = true;
     result.stencilAttachmentExport = true;
     result.bdaWrites = true;
+    result.addressBases = {{{AddressBaseSource::ShaderData, 2u}, {AddressBaseSource::ShaderData, 3u}}, {{AddressBaseSource::FlattenedSrt, 7u}, {AddressBaseSource::FlattenedSrt, 8u}}};
     result.layerReplaySafe = true;
     result.stencilReferenceDword = 23u;
     result.poisonedSrtReads = 3;
