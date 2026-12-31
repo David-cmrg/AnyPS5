@@ -942,10 +942,25 @@ std::vector<SwappcCall> analyzeSwappcCalls(const RdnaProgram& program, const Swa
 
     linkEscape = requireReturnAddressesStayInCalls(program, calls, unlinked, swappc != nullptr ? swappc->waveSize : 0u, escapeError);
 
+    const auto contains = [](const SwappcCall& call, std::uint32_t index) { return !call.fetch && index >= call.targetIndex && index <= call.returnIndex; };
     for (std::size_t first = 0; first < calls.size(); ++first) {
-        if (!calls[first].fetch && calls[first].callIndex >= calls[first].targetIndex && calls[first].callIndex <= calls[first].returnIndex) {
-            throw std::invalid_argument("recursive scalar call at program counter " + toHexString(program.instructions[calls[first].callIndex].programCounter) +
-                ": the call executes inside its own call region");
+        std::vector<std::size_t> open;
+        if (!calls[first].fetch) open.push_back(first);
+        for (std::size_t cursor = 0; cursor < open.size(); ++cursor) {
+            for (std::size_t outer = 0; outer < calls.size(); ++outer) {
+                if (!contains(calls[outer], calls[open[cursor]].callIndex)) continue;
+                if (outer == first) {
+                    throw std::invalid_argument("recursive scalar call at program counter " + toHexString(program.instructions[calls[first].callIndex].programCounter) +
+                        ": the call executes inside its own call region");
+                }
+                if (std::ranges::find(open, outer) == open.end()) open.push_back(outer);
+            }
+        }
+        for (std::size_t cursor = 1; cursor < open.size(); ++cursor) {
+            const auto& outer = calls[open[cursor]];
+            for (auto index = calls[first].targetIndex; index <= calls[first].returnIndex; ++index) {
+                if (!contains(outer, index) && touchesLinkRegister(program.instructions[index], outer.linkRegister)) throw escapeError(outer, program.instructions[index]);
+            }
         }
         for (std::size_t second = first + 1u; second < calls.size(); ++second) {
             if (calls[first].fetch || calls[second].fetch) {
@@ -1006,7 +1021,9 @@ std::vector<SwappcCall> analyzeSwappcCalls(const RdnaProgram& program, const Swa
                         toHexString(program.instructions[call.callIndex].programCounter) + ": control flow enters the call region from program counter " +
                         toHexString(program.instructions[transfer.index].programCounter));
                 }
-                if (sourceInside && !targetInside && transfer.index != call.returnIndex) {
+                const SwappcCall* called = findCallAt(calls, transfer.index);
+                const bool comesBack = called != nullptr && !called->fetch;
+                if (sourceInside && !targetInside && transfer.index != call.returnIndex && !comesBack) {
                     throw std::invalid_argument("unclosable scalar call/return pairing at program counter " +
                         toHexString(program.instructions[call.callIndex].programCounter) + ": control flow leaves the call region at program counter " +
                         toHexString(program.instructions[transfer.index].programCounter));

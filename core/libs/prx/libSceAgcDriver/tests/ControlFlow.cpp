@@ -584,6 +584,28 @@ void verifyScheduledJumpTable() {
     for (const auto& rejected : refused) require(refusal(rejected).find("unsupported dynamic s_setpc_b64") != std::string::npos, "a rewritten or conditional two-dword table index was accepted");
 }
 
+void verifyCallsBetweenDisjointRegions() {
+    const std::array<std::uint32_t, 7> helperBeforeCaller{0xbb080003u, 0xbf810000u, 0xbe840381u, 0xbe80200cu, 0xbb0cfffdu, 0xbe802008u, 0xbf9f0000u};
+    const auto graph = GraphBuilder{}.Build(RdnaInstructionDecoder{}.Decode(helperBeforeCaller));
+    const auto blockAt = [&](std::uint32_t programCounter) {
+        const auto found = std::ranges::find(graph.blocks, programCounter, &BasicBlock::startProgramCounter);
+        require(found != graph.blocks.end(), "a call between regions has no block at " + std::to_string(programCounter));
+        return found;
+    };
+    require(blockAt(0x10u)->successors == std::vector<std::uint32_t>{blockAt(0x8u)->id}, "a call out of a region does not enter the helper");
+    require(blockAt(0x8u)->successors == std::vector<std::uint32_t>{blockAt(0x14u)->id}, "a helper outside its caller's region does not return behind the call");
+    const std::vector<std::tuple<std::string_view, std::vector<std::uint32_t>, std::string_view>> refused{
+        {"helper that writes its caller's link", {0xbb080003u, 0xbf810000u, 0xbe880380u, 0xbe80200cu, 0xbb0cfffdu, 0xbe802008u, 0xbf9f0000u}, "escapes the constant-offset call/return model"},
+        {"helper that reads its caller's link", {0xbb080003u, 0xbf810000u, 0xbe840309u, 0xbe80200cu, 0xbb0cfffdu, 0xbe802008u, 0xbf9f0000u}, "escapes the constant-offset call/return model"},
+        {"helper that calls with its caller's link", {0xbb080004u, 0xbf810000u, 0xbe802008u, 0xbb08fffeu, 0xbe80200cu, 0xbb0cfffdu, 0xbe802008u, 0xbf9f0000u}, "escapes the constant-offset call/return model"},
+        {"two regions that call each other", {0xbf850001u, 0xbf810000u, 0xbb0c0001u, 0xbe802008u, 0xbb08fffdu, 0xbe80200cu, 0xbf9f0000u}, "recursive scalar call"},
+    };
+    for (const auto& [name, code, message] : refused) {
+        const auto error = refusal(code);
+        require(error.find(message) != std::string::npos, std::string(name) + ": expected a refusal with '" + std::string(message) + "', got '" + error + "'");
+    }
+}
+
 void verifyNullSwappc() {
     const std::array<std::uint32_t, 2> jump{0xbefd210cu, 0xbf810000u};
     const auto swappc = RdnaInstructionDecoder{}.Decode(jump).instructions.front();
@@ -1539,6 +1561,7 @@ done:
         VerifyBranchingBodyTail();
         verifyCallLinkOverwrittenByWave64Compare();
         verifyCallLinkMaskReadByScalarInstruction();
+        verifyCallsBetweenDisjointRegions();
         verifyLargeLoopExitFallback();
         verifyNestedExitForwarders();
         verifyEmptyLoopContinues();

@@ -28,6 +28,8 @@ alignas(256) constexpr std::array<std::uint32_t, 17> CallForward{0x34020084u, 0x
 alignas(256) constexpr std::array<std::uint32_t, 18> CallBackward{0x34020084u, 0xe0381000u, 0x80000401u, 0xbf8c3f70u, 0xbf820008u, 0x4a0808ffu, 0x13579bdfu, 0x3a0a0affu, 0xa5a5a5a5u, 0x4a0c0f06u, 0x3a0e0effu, 0x5a5a5a5au, 0xbe802008u, 0xbb08fff7u, 0xbf820000u, 0xe0781000u, 0x80010401u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 17> CallAfterEnd{0x34020084u, 0xe0381000u, 0x80000401u, 0xbf8c3f70u, 0xbb080003u, 0xe0781000u, 0x80010401u, 0xbf810000u, 0x4a0808ffu, 0x13579bdfu, 0x3a0a0affu, 0xa5a5a5a5u, 0x4a0c0f06u, 0x3a0e0effu, 0x5a5a5a5au, 0xbe802008u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 24> MixedNested{0x34020084u, 0xe0381000u, 0x80000401u, 0xbf8c3f70u, 0xbe8a1f00u, 0x800aff0au, 0x00000014u, 0x820b800bu, 0xbe88210au, 0xbf82000bu, 0x4a0808ffu, 0x13579bdfu, 0xbb0c0001u, 0xbf820006u, 0x3a0a0affu, 0xa5a5a5a5u, 0x4a0c0f06u, 0x3a0e0effu, 0x5a5a5a5au, 0xbe80200cu, 0xbe802008u, 0xe0781000u, 0x80010401u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 19> HelperBeforeCaller{0x34020084u, 0xe0381000u, 0x80000401u, 0xbf8c3f70u, 0xbb080008u, 0xe0781000u, 0x80010401u, 0xbf810000u, 0x4a0808ffu, 0x13579bdfu, 0x3a0a0affu, 0xa5a5a5a5u, 0xbe80200cu, 0xbb0cfffau, 0x4a0c0f06u, 0x3a0e0effu, 0x5a5a5a5au, 0xbe802008u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 21> CallChain{0x34020084u, 0xe0381000u, 0x80000401u, 0xbf8c3f70u, 0xbb080006u, 0xe0781000u, 0x80010401u, 0xbf810000u, 0x3a0a0affu, 0xa5a5a5a5u, 0xbe80200eu, 0x4a0808ffu, 0x13579bdfu, 0xbb0c0003u, 0x3a0e0effu, 0x5a5a5a5au, 0xbe802008u, 0xbb0efff6u, 0x4a0c0f06u, 0xbe80200cu, 0xbf810000u};
 
 constexpr std::array<std::uint32_t, 8> Selectors{0u, 1u, 2u, 3u, 4u, 7u, 0x80000000u, 0xffffffffu};
 constexpr const char* Names[Results] = {"add", "xor", "sum", "xor_second"};
@@ -98,8 +100,8 @@ int main() {
         const bool distinctTarget = defaultTarget.subgroupSize != wave32Target.subgroupSize;
         std::printf("static call targets: default subgroup %u, ComputeTarget(32) subgroup %u\n", defaultTarget.subgroupSize, wave32Target.subgroupSize);
         std::uint32_t lanes = 0u, dispatches = 0u;
-        const std::array<std::span<const std::uint32_t>, 5> variants{SwappcForward, CallForward, CallBackward, CallAfterEnd, MixedNested};
-        const std::array<const char*, 5> names{"SWAPPC forward", "CALL forward", "CALL backward", "CALL after endpgm", "mixed nested calls"};
+        const std::array<std::span<const std::uint32_t>, 7> variants{SwappcForward, CallForward, CallBackward, CallAfterEnd, MixedNested, HelperBeforeCaller, CallChain};
+        const std::array<const char*, 7> names{"SWAPPC forward", "CALL forward", "CALL backward", "CALL after endpgm", "mixed nested calls", "helper before its caller", "chain of calls"};
         for (std::size_t index = 0; index < variants.size(); ++index) {
             const auto code = variants[index];
             Run(*device, code, 32, wave32Target);
@@ -115,7 +117,7 @@ int main() {
             dispatches += distinctTarget ? 3u : 2u;
             std::printf("passed %s: %u lanes, %u output comparisons\n", names[index], variantLanes, variantLanes * Results);
         }
-        std::printf("static call execution passed: 5 variants, %u dispatches, %u lanes, %u output comparisons\n", dispatches, lanes, lanes * Results);
+        std::printf("static call execution passed: 7 variants, %u dispatches, %u lanes, %u output comparisons\n", dispatches, lanes, lanes * Results);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
