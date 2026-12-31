@@ -1901,7 +1901,7 @@ DirectCensusReason ClassifyDirectDraw(const State& state, const Pm4::DrawParamet
     if (anyBinding(writesBeyondTargets)) return DirectCensusReason::Writes;
     if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && !shader.program->vertexAttributes.empty(); })) return DirectCensusReason::Fetch;
     if (state.quadList) return DirectCensusReason::QuadList;
-    if (draw.indexed && state.primitiveRestart && !primitiveListRestart && !state.stages.mesh && listTopology) return DirectCensusReason::Restart;
+    if (draw.indexed && (state.expandedListRestart || (state.primitiveRestart && !primitiveListRestart && !state.stages.mesh && listTopology))) return DirectCensusReason::Restart;
     if (state.stages.mesh) return DirectCensusReason::Mesh;
     return DirectCensusReason::Qualifies;
 }
@@ -2739,20 +2739,31 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
     if (state.quadList || StripPatches(state, shaders)) {
         Require(!draw.indirect, state.quadList ? "indirect quad-list draw is unsupported" : "an indirect triangle strip through emulated barycentric patches is unsupported");
         Require(state.quadList || !draw.indexed || !state.primitiveRestart, "an indexed triangle strip with primitive restart through emulated barycentric patches is unsupported");
-        const std::uint32_t primitives = state.quadList ? draw.indexCount / 4u : draw.indexCount >= 3u ? draw.indexCount - 2u : 0u;
+        std::uint32_t primitives = state.quadList ? draw.indexCount / 4u : draw.indexCount >= 3u ? draw.indexCount - 2u : 0u;
         if (primitives == 0u || draw.instanceCount == 0u) {
             inputs.nothing = true;
             return inputs;
         }
         const std::uint32_t corners = state.quadList ? 6u : 3u;
         Require(primitives <= std::numeric_limits<std::uint32_t>::max() / corners, "expanded index count overflow");
-        const std::uint32_t outputIndexCount = primitives * corners;
-        const std::size_t expandedIndexBytes = static_cast<std::size_t>(outputIndexCount) * sizeof(std::uint32_t);
-        Require(!draw.indexed || draw.indexCount <= draw.indexLimit || expandedIndexBytes <= MaxZeroPaddedIndexBytes, "an indexed draw past MAX_SIZE needs more zero indices than the driver supports");
+        Require(!draw.indexed || draw.indexCount <= draw.indexLimit || static_cast<std::size_t>(primitives) * corners * sizeof(std::uint32_t) <= MaxZeroPaddedIndexBytes, "an indexed draw past MAX_SIZE needs more zero indices than the driver supports");
         if (draw.indexed && !waitForPaddedIndices(static_cast<std::size_t>(indexBytes))) {
             inputs.result = DrawResult::RecorderLost;
             return inputs;
         }
+        std::vector<std::byte> restarted;
+        if (draw.indexed && state.expandedListRestart) {
+            GuestMemory::FlushGpuWrites(draw.indexAddress, static_cast<std::size_t>(indexBytes));
+            restarted.resize(static_cast<std::size_t>(draw.indexCount) * draw.indexSize);
+            GuestMemory::Read(draw.indexAddress, std::span(restarted).first(static_cast<std::size_t>(indexBytes)), draw.indexSize);
+            primitives = CompactListRestart(restarted, draw.indexSize, 4u) / 4u;
+            if (primitives == 0u) {
+                inputs.nothing = true;
+                return inputs;
+            }
+        }
+        const std::uint32_t outputIndexCount = primitives * corners;
+        const std::size_t expandedIndexBytes = static_cast<std::size_t>(outputIndexCount) * sizeof(std::uint32_t);
         auto indexCopy = std::make_shared<Buffer>(context, expandedIndexBytes, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
         auto* outIndices = reinterpret_cast<std::uint32_t*>(indexCopy->Bytes().data());
         std::uint32_t maxIdx = 0;
@@ -2803,6 +2814,11 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
             GuestMemory::FlushGpuWrites(draw.indexAddress, static_cast<std::size_t>(indexBytes));
             GuestMemory::CheckRange(reinterpret_cast<const void*>(draw.indexAddress), static_cast<std::size_t>(indexBytes), draw.indexSize);
             const auto readIndex = [&](std::uint32_t idx) -> std::uint32_t {
+                if (!restarted.empty()) {
+                    std::uint32_t v = 0;
+                    std::memcpy(&v, restarted.data() + static_cast<std::size_t>(idx) * draw.indexSize, draw.indexSize);
+                    return v;
+                }
                 if (idx >= draw.indexLimit) return 0;
                 if (draw.indexSize == 2) {
                     std::uint16_t v = 0;
@@ -2841,7 +2857,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         inputs.expandedIndexCount = outputIndexCount;
         inputs.indices = std::move(indexCopy);
         if (draw.indexed && draw.indexCount > draw.indexLimit) inputs.paddedIndexBytes = expandedIndexBytes;
-    } else if (const bool compacts = draw.indexed && state.primitiveRestart && !context.primitiveListRestart && !state.stages.mesh && (state.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST || state.topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST || state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST); compacts || (draw.indexed && draw.indexCount > draw.indexLimit)) {
+    } else if (const bool compacts = draw.indexed && (state.expandedListRestart || (state.primitiveRestart && !context.primitiveListRestart && !state.stages.mesh && (state.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST || state.topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST || state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST))); compacts || (draw.indexed && draw.indexCount > draw.indexLimit)) {
         const auto drawnBytes = static_cast<std::size_t>(draw.indexCount) * draw.indexSize;
         if (drawnBytes == 0) {
             inputs.nothing = true;

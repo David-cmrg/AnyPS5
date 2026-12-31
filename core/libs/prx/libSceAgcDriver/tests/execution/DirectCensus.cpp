@@ -160,6 +160,14 @@ std::vector<Case> Cases() {
         cases.push_back(std::move(draw));
     }
     {
+        auto draw = Plain("an indexed rectangle list with restart", DirectCensusReason::Restart);
+        draw.state.rectList = true;
+        draw.state.topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
+        draw.state.expandedListRestart = true;
+        draw.primitiveListRestart = true;
+        cases.push_back(std::move(draw));
+    }
+    {
         auto draw = Plain("an indexed triangle list with restart and no device list restart", DirectCensusReason::Restart);
         draw.state.primitiveRestart = true;
         cases.push_back(std::move(draw));

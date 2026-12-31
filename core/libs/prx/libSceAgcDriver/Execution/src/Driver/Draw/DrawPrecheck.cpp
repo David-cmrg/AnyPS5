@@ -196,7 +196,7 @@ std::optional<DrawVerdict> Driver::precheckDraw(const QueueState& queue, const S
             const std::uint32_t allOnes = drawParameters.indexSize == 2 ? 0xffffu : 0xffffffffu;
             const auto type = primitive == queue.userConfig.end() ? 0u : primitive->second & 0x3fu;
             const bool strip = type == 3 || type == 5 || type == 6 || type == 21;
-            const bool list = type == 1 || type == 2 || type == 4;
+            const bool list = type == 1 || type == 2 || type == 4 || type == 7 || type == 17 || type == 19;
             if (!strip && !list) {
                 rejected = "AGC graphics: primitive restart is only supported for strips and lists";
                 return DrawVerdict::Rejected;

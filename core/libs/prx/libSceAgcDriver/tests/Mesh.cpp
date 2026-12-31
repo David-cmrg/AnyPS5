@@ -93,6 +93,7 @@ std::size_t CellPixel(std::uint32_t triangle) {
 alignas(256) std::array<Vertex, 3 * Triangles> Scrambled{};
 alignas(256) std::array<std::uint16_t, 3 * Triangles> Indices{};
 alignas(256) std::array<std::uint16_t, 3 * Triangles + 1> OddIndices{};
+alignas(256) std::array<std::uint16_t, 11> RestartIndices{};
 alignas(256) std::array<Vertex, 3 * Triangles> Ordered{};
 constexpr std::uint32_t WideFastLaunchSkipped = 65535;
 alignas(256) std::array<Vertex, 3 * (WideFastLaunchSkipped + Triangles)> WideFastLaunch{};
@@ -247,8 +248,9 @@ void DrawMesh(AgcDriver::VulkanDevice& device, const MeshDraw& setup) {
 constexpr ShaderRecompiler::MeshConfiguration SmallSubgroup{4u, 4u, 12u, 12u, 4u, 64u, 1024u, 0u, 4u};
 constexpr ShaderRecompiler::MeshConfiguration WideSubgroup{4u, 32u, 96u, 96u, 32u, 128u, 2048u, 0u, 4u};
 constexpr ShaderRecompiler::MeshConfiguration FastLaunchSubgroup{1u, 1u, 1u, 3u, 1u, 32u, 128u, 0u, 4u};
-AgcDriver::Graphics::State DecodeRectListState(std::uint32_t primitivesPerGroup, std::uint32_t verticesPerGroup) {
+AgcDriver::Graphics::State DecodeRectListState(std::uint32_t primitivesPerGroup, std::uint32_t verticesPerGroup, bool restart) {
     AgcDriver::QueueState queue;
+    queue.userConfig[0x24b] = restart ? 1u : 0u;
     queue.userConfig[0x242] = 17;
     queue.userConfig[0x25b] = (verticesPerGroup << 9u) | primitivesPerGroup;
     queue.context = {
@@ -428,13 +430,18 @@ int main() {
         }
 
         for (const auto& [name, primitivesPerGroup, verticesPerGroup] : {std::tuple{"one subgroup", 4u, 12u}, std::tuple{"one rectangle per subgroup", 1u, 3u}}) {
-            const auto decoded = DecodeRectListState(primitivesPerGroup, verticesPerGroup);
-            Require(decoded.stages.mesh.has_value() && decoded.stages.mesh->primitivesPerGroup == primitivesPerGroup, std::string("rect list geometry draw, ") + name + ": the decoded subgroup changed");
-            ClearPixels();
-            DrawMesh(device, {*decoded.stages.mesh, {reinterpret_cast<std::uintptr_t>(Indices.data()), 6u, 2, 1, 0, true}, VertexBufferDescriptor(Scrambled.data(), static_cast<std::uint32_t>(Scrambled.size())), ShaderRecompiler::MeshDrawPushOffsetBytes, false, 64u, VK_CULL_MODE_NONE, {}, decoded.stages.registerValue, {}, &decoded});
-            for (std::uint32_t triangle = 0; triangle < Triangles; ++triangle) {
-                const auto offset = CellPixel(triangle);
-                Require(PixelIs(offset, triangle < 2u ? TriangleColor(triangle) : Background), std::string("indexed rect list of two rectangles, ") + name + ": triangle " + std::to_string(triangle) + " pixel " + PixelText(offset));
+            RestartIndices = {Indices[6], Indices[7], 0xffffu, Indices[0], Indices[1], Indices[2], 0xffffu, Indices[3], Indices[4], Indices[5], Indices[8]};
+            for (const bool restart : {false, true}) {
+                const auto decoded = DecodeRectListState(primitivesPerGroup, verticesPerGroup, restart);
+                const auto what = std::string("indexed rect list of two rectangles") + (restart ? " and primitive restart, " : ", ") + name;
+                Require(decoded.stages.mesh.has_value() && decoded.stages.mesh->primitivesPerGroup == primitivesPerGroup, what + ": the decoded subgroup changed");
+                ClearPixels();
+                const auto indices = reinterpret_cast<std::uintptr_t>(restart ? RestartIndices.data() : Indices.data());
+                DrawMesh(device, {*decoded.stages.mesh, {indices, restart ? static_cast<std::uint32_t>(RestartIndices.size()) : 6u, 2, 1, 0, true}, VertexBufferDescriptor(Scrambled.data(), static_cast<std::uint32_t>(Scrambled.size())), ShaderRecompiler::MeshDrawPushOffsetBytes, false, 64u, VK_CULL_MODE_NONE, {}, decoded.stages.registerValue, {}, &decoded});
+                for (std::uint32_t triangle = 0; triangle < Triangles; ++triangle) {
+                    const auto offset = CellPixel(triangle);
+                    Require(PixelIs(offset, triangle < 2u ? TriangleColor(triangle) : Background), what + ": triangle " + std::to_string(triangle) + " pixel " + PixelText(offset));
+                }
             }
         }
 

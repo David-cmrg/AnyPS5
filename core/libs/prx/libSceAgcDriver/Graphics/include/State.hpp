@@ -221,6 +221,7 @@ struct State {
     std::uint32_t stereoViewport = 0;
     VkPrimitiveTopology topology;
     bool primitiveRestart = false;
+    bool expandedListRestart = false;
     VkViewport viewport;
     std::vector<VkViewport> extraViewports;
     std::vector<VkRect2D> viewportScissors;

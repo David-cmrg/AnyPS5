@@ -580,7 +580,7 @@ void stateTests() {
     (void)AgcDriver::Graphics::DecodeState(queue);
     Require(AgcDriver::Graphics::DrawRejection(queue, false).empty(), "primitive restart rejected a non-indexed draw");
     queue.userConfig[0x242] = 9;
-    Require(AgcDriver::Graphics::DrawRejection(queue, true).find("point, line and triangle") != std::string::npos, "primitive restart was accepted for patches");
+    Require(AgcDriver::Graphics::DrawRejection(queue, true).find("point, line, triangle, rectangle and quad") != std::string::npos, "primitive restart was accepted for patches");
     queue.userConfig[0x242] = 6;
     queue.context[0x103] = 0xffffffffu;
     Require(AgcDriver::Graphics::DrawRejection(queue, true).empty(), "primitive restart was rejected for an indexed strip");
@@ -1556,7 +1556,7 @@ void ShaderStageTests() {
             rect.context[0x1b4] = 2;
             const auto state = AgcDriver::Graphics::DecodeState(rect);
             Require(state.stages.path == AgcDriver::Graphics::ShaderPath::Geometry && state.stages.mesh.has_value(), "a rect-list geometry draw did not decode on the geometry mesh path");
-            Require(!state.rectList && state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && !state.primitiveRestart, "a rect-list geometry draw did not keep rectList false, triangle-list topology and primitiveRestart false");
+            Require(!state.rectList && state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && state.primitiveRestart && !state.expandedListRestart, "a rect-list geometry draw did not keep rectList false, triangle-list topology and its primitive restart");
             Require(AgcDriver::Graphics::RasterPrimitiveOf(state) == ShaderRecompiler::RasterPrimitive::Triangle, "a rect-list geometry draw with triangle output did not rasterize as triangles");
             const auto& mesh = *state.stages.mesh;
             Require(mesh.inputPrimitive == primitive && mesh.primitivesPerGroup == 21u && mesh.verticesPerGroup == 63u && mesh.maxVertices == 63u && mesh.maxPrimitives == 21u && mesh.outputPrimitiveSize == 3u && mesh.esgsItemSize == 4u, "rect-list geometry subgroup assembly changed");
@@ -1564,7 +1564,7 @@ void ShaderStageTests() {
             const auto rules = AgcDriver::Graphics::MeshArgumentRulesFor(context, mesh, 63u);
             Require(rules.inputSize == 3u && rules.step == 3u, "rect-list geometry mesh arguments did not use 3-vertex step-3 input assembly");
             Require(AgcDriver::Graphics::DrawRejection(rect, false).empty(), "the precheck rejected a non-indexed rect-list geometry draw");
-            Require(AgcDriver::Graphics::DrawRejection(rect, true).find("primitive restart") != std::string::npos, "the precheck accepted indexed primitive restart on a rect-list geometry draw");
+            Require(AgcDriver::Graphics::DrawRejection(rect, true).empty(), "the precheck rejected indexed primitive restart on a rect-list geometry draw");
             rect.userConfig[0x25b] = (2u << 9u) | 1u;
             expectFailure([&] { AgcDriver::Graphics::DecodeState(rect); }, "invalid geometry subgroup output");
             rect.userConfig[0x25b] = (63u << 9u) | 21u;
@@ -14058,10 +14058,12 @@ void quadListTests() {
     Require(state.quadList, "quad-list state flag was not set");
     Require(state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, "quad-list did not decode to triangle list topology");
     Require(RasterPrimitiveOf(state) == ShaderRecompiler::RasterPrimitive::Triangle, "quad-list did not produce triangle raster primitive");
-    Require(!state.primitiveRestart, "quad-list must not have primitive restart enabled");
+    Require(!state.primitiveRestart && !state.expandedListRestart, "quad-list must not have primitive restart enabled");
     queue.userConfig[0x24b] = 1;
+    queue.context[0x103] = 0xffffffffu;
+    Require(DrawRejection(queue, true).empty(), "primitive restart was rejected for an indexed quad list");
     state = DecodeState(queue);
-    Require(!state.primitiveRestart, "quad-list must suppress primitive restart");
+    Require(!state.primitiveRestart && state.expandedListRestart, "quad-list primitive restart reached the pipeline or was lost");
     queue.userConfig[0x24b] = 0;
     const Context context{};
     std::array<std::uint16_t, 8> indices{0, 1, 2, 3, 2, 3, 4, 5};
