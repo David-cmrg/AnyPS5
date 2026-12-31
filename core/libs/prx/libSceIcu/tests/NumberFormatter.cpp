@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <exception>
 #include <source_location>
+#include <string_view>
 #include <type_traits>
 
 namespace UnumfClose {
@@ -200,11 +201,34 @@ void Run() {
     unumf_closeResult_nid_postfix(formatted);
 }
 
+void MeasureUnit(std::u16string_view skeleton, const char* locale, double value, std::u16string_view expected) {
+    std::int32_t status = 0;
+    auto* formatter = unumf_openForSkeletonAndLocale_nid_postfix(skeleton.data(), static_cast<std::int32_t>(skeleton.size()), locale, &status);
+    auto* formatted = unumf_openResult_nid_postfix(&status);
+    Require(formatter != nullptr && formatted != nullptr && status <= 0);
+    unumf_formatDouble_nid_postfix(formatter, value, formatted, &status);
+    Require(status <= 0);
+    std::array<char16_t, 32> output{};
+    const auto length = unumf_resultToString_nid_postfix(formatted, output.data(), static_cast<std::int32_t>(output.size()), &status);
+    Require(status <= 0 && length == static_cast<std::int32_t>(expected.size()));
+    Require(std::u16string_view(output.data()) == expected);
+    unumf_closeResult_nid_postfix(formatted);
+    unumf_close_nid_postfix(formatter);
+}
+
+void RunMeasureUnits() {
+    MeasureUnit(u"measure-unit/length-kilometer", "en", 3, u"3 km");
+    MeasureUnit(u"unit/kilometer unit-width-full-name", "en", 1, u"1 kilometer");
+    MeasureUnit(u"unit/kilometer unit-width-full-name", "de", 2.5, u"2,5 Kilometer");
+    MeasureUnit(u"unit/meter-per-second", "xx", 0, u"0 m/s");
+}
+
 } // namespace UnumfFormatAndResult
 
 void CheckIcuNumberFormatter() {
     UnumfClose::Run();
     UnumfCloseResult::Run();
     UnumfFormatAndResult::Run();
+    UnumfFormatAndResult::RunMeasureUnits();
     UnumfOpenResult::Run();
 }

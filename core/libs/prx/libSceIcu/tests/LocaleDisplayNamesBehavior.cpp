@@ -140,18 +140,19 @@ void CompareAll(const Pair& pair) {
     Compare(pair, Query::KeyValue, "", "");
 }
 
-void CheckWithoutData() {
+void CheckBundledData() {
     const Pair english = Open("en", {});
     CompareAll(english);
-    Require(Name(english, Query::Locale, "ja_JP") == u"ja (JP)");
-    Require(Name(english, Query::Script, "Latn") == u"Latn");
-    Require(Name(english, Query::Region, "DE") == u"DE");
-    Require(Name(english, Query::KeyValue, "calendar", "gregorian") == u"gregorian");
+    Require(Name(english, Query::Locale, "ja_JP") == u"Japanese (Japan)");
+    Require(Name(english, Query::Script, "Latn") == u"Latin");
+    Require(Name(english, Query::Region, "DE") == u"Germany");
+    Require(Name(english, Query::KeyValue, "calendar", "gregorian") == u"Gregorian Calendar");
     Close(english);
 
     const Pair strict = Open("fr", {UDISPCTX_DIALECT_NAMES, UDISPCTX_LENGTH_SHORT, UDISPCTX_NO_SUBSTITUTE});
     CompareAll(strict);
-    Require(Name(strict, Query::Locale, "ja_JP", nullptr, IllegalArgument).empty());
+    Require(Name(strict, Query::Locale, "ja_JP") == u"japonais (Japon)");
+    Require(Name(strict, Query::Locale, "xx_YY", nullptr, IllegalArgument).empty());
     Close(strict);
 
     std::int32_t status = U_ZERO_ERROR;
@@ -180,7 +181,8 @@ void CheckContexts() {
     const Pair pair{uldn_openForContext("de", known.data(), static_cast<std::int32_t>(known.size()), &nativeStatus), guest};
     Require(nativeStatus == U_ZERO_ERROR);
     CompareAll(pair);
-    Require(Name(pair, Query::Region, "DE", nullptr, IllegalArgument).empty());
+    Require(Name(pair, Query::Region, "DE") == u"Deutschland");
+    Require(Name(pair, Query::Region, "XY", nullptr, IllegalArgument).empty());
     Close(pair);
 
     status = U_ZERO_ERROR;
@@ -215,12 +217,12 @@ void CheckHandles() {
     Require(status == U_ZERO_ERROR);
 
     status = U_ZERO_ERROR;
-    Require(uldn_regionDisplayName_nid_postfix(pair.guest, "DE", buffer.data(), 1, &status) == 2);
+    Require(uldn_regionDisplayName_nid_postfix(pair.guest, "TD", buffer.data(), 1, &status) == 4);
     Require(status == BufferOverflow);
     for (const auto unit : buffer) Require(unit == Sentinel);
     status = U_ZERO_ERROR;
-    Require(uldn_regionDisplayName_nid_postfix(pair.guest, "DE", buffer.data(), 2, &status) == 2);
-    Require(status == NotTerminated && buffer[0] == u'D' && buffer[1] == u'E' && buffer[2] == Sentinel);
+    Require(uldn_regionDisplayName_nid_postfix(pair.guest, "TD", buffer.data(), 4, &status) == 4);
+    Require(status == NotTerminated && std::u16string_view(buffer.data(), 4) == u"Chad" && buffer[4] == Sentinel);
 
     std::array<std::uint32_t, 8> foreign{};
     foreign.fill(0xa5a5a5a5);
@@ -298,7 +300,7 @@ int main(int argc, char** argv) {
         CheckWithData(argv[1], argv[2]);
         return 0;
     }
-    CheckWithoutData();
+    CheckBundledData();
     CheckContexts();
     CheckHandles();
 }

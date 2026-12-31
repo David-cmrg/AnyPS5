@@ -157,13 +157,15 @@ void DifferentialMatrix() {
 }
 
 void ExpectedValuesAndEdgeCases() {
-    CheckExpected("fr_FR@calendar=gregorian", "calendar", "en_US", u"gregorian");
+    CheckExpected("fr_FR@calendar=gregorian", "calendar", "en_US", u"Gregorian Calendar", U_USING_FALLBACK_WARNING);
+    CheckExpected("fr_FR@calendar=gregorian", "calendar", "fr_FR", u"calendrier gr\u00e9gorien", U_USING_FALLBACK_WARNING);
+    CheckExpected("fr_FR@calendar=unknown", "calendar", "en_US", u"unknown");
     CheckExpected("de_DE@collation=PHONEBOOK;currency=EUR", "collation", "en_US", u"PHONEBOOK");
     CheckExpected("de_DE@collation=PHONEBOOK;currency=EUR", "currency", "en_US", u"Euro", U_USING_FALLBACK_WARNING);
     CheckExpected("de_DE@collation=PHONEBOOK;currency=EUR", "CURRENCY", nullptr, u"Euro", U_USING_FALLBACK_WARNING);
     CheckExpected("de-DE-u-co-phonebk", "co", "en_US", u"");
-    CheckExpected("de-DE-u-co-phonebk", "collation", "en_US", u"phonebook");
-    CheckExpected("de_DE@collation=phonebook", "collation", "en_US", u"phonebook");
+    CheckExpected("de-DE-u-co-phonebk", "collation", "en_US", u"Phonebook Sort Order", U_USING_FALLBACK_WARNING);
+    CheckExpected("de_DE@collation=phonebook", "collation", "en_US", u"Phonebook Sort Order", U_USING_FALLBACK_WARNING);
     CheckExpected("en_US", "calendar", "en_US", u"");
 
     Require(uloc_getDisplayKeywordValue_nid_postfix("fr_FR@calendar=gregorian", "calendar", "en_US", nullptr, 0, nullptr) == 0);
@@ -173,14 +175,14 @@ void ExpectedValuesAndEdgeCases() {
     Require(status == U_ILLEGAL_ARGUMENT_ERROR);
 
     status = U_ZERO_ERROR;
-    char16_t exact[11];
-    std::fill_n(exact, 11, Sentinel);
+    char16_t exact[20];
+    std::fill_n(exact, 20, Sentinel);
     const std::int32_t exactLen = uloc_getDisplayKeywordValue_nid_postfix(
-        "fr_FR@calendar=gregorian", "calendar", "en_US", exact + 1, 9, &status);
-    Require(exactLen == 9);
+        "fr_FR@calendar=gregorian", "calendar", "en_US", exact + 1, 18, &status);
+    Require(exactLen == 18);
     Require(status == U_STRING_NOT_TERMINATED_WARNING);
-    Require(exact[0] == Sentinel && exact[10] == Sentinel);
-    Require(std::u16string(exact + 1, 9) == u"gregorian");
+    Require(exact[0] == Sentinel && exact[19] == Sentinel);
+    Require(std::u16string(exact + 1, 18) == u"Gregorian Calendar");
 
     status = U_ZERO_ERROR;
     char16_t currencyOverflow[6];
@@ -192,16 +194,16 @@ void ExpectedValuesAndEdgeCases() {
     for (const char16_t unit : currencyOverflow) Require(unit == Sentinel);
 
     status = U_ZERO_ERROR;
-    char16_t largeCapDest[12];
-    std::fill_n(largeCapDest, 12, Sentinel);
+    char16_t largeCapDest[21];
+    std::fill_n(largeCapDest, 21, Sentinel);
     const std::int32_t hugeLen = uloc_getDisplayKeywordValue_nid_postfix(
         "fr_FR@calendar=gregorian", "calendar", "en_US",
         largeCapDest + 1, std::numeric_limits<std::int32_t>::max(), &status);
-    Require(hugeLen == 9);
-    Require(status == U_USING_DEFAULT_WARNING);
+    Require(hugeLen == 18);
+    Require(status == U_USING_FALLBACK_WARNING);
     Require(largeCapDest[0] == Sentinel);
-    Require(std::u16string(largeCapDest + 1) == u"gregorian");
-    Require(largeCapDest[11] == Sentinel);
+    Require(std::u16string(largeCapDest + 1) == u"Gregorian Calendar");
+    Require(largeCapDest[20] == Sentinel);
 }
 
 void GuestMemorySafety() {
@@ -211,7 +213,7 @@ void GuestMemorySafety() {
     auto* badDest = reinterpret_cast<char16_t*>(std::uintptr_t{0x10});
 
     std::int32_t status = U_ZERO_ERROR;
-    char16_t dest[16]{};
+    char16_t dest[32]{};
 
     RequireInvalidArgument([&] {
         uloc_getDisplayKeywordValue_nid_postfix("fr_FR@calendar=gregorian", "calendar", "en_US", dest, 16, badStatus);
@@ -247,9 +249,9 @@ void GuestMemorySafety() {
     }
     status = U_ZERO_ERROR;
     const std::int32_t splitLen = uloc_getDisplayKeywordValue_nid_postfix(
-        reinterpret_cast<const char*>(mapping.data + Page - 5), "calendar", "en_US", dest, 16, &status);
-    Require(splitLen == 9 && status == U_USING_DEFAULT_WARNING);
-    Require(std::u16string(dest) == u"gregorian");
+        reinterpret_cast<const char*>(mapping.data + Page - 5), "calendar", "en_US", dest, 32, &status);
+    Require(splitLen == 18 && status == U_USING_FALLBACK_WARNING);
+    Require(std::u16string(dest) == u"Gregorian Calendar");
 
     mapping.Protect(Page, Page, 0);
     status = U_ZERO_ERROR;

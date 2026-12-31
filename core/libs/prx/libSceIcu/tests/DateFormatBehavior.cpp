@@ -211,6 +211,8 @@ void CheckIcuDateFormatBehavior() {
     KnownDate("th_TH@calendar=buddhist", u"Asia/Bangkok", u"yyyy-MM-dd", 0, u"2513-01-01");
     KnownDate("en_US", u"America/New_York", u"HH:mm XXX", 1710053940000., u"01:59 -05:00");
     KnownDate("en_US", u"America/New_York", u"HH:mm XXX", 1710054000000., u"03:00 -04:00");
+    KnownDate("en_US", u"Asia/Tokyo", u"VVVV", 0, u"Japan Time");
+    KnownDate("it_IT", u"Pacific/Apia", u"VVVV", 0, u"Ora Samoa");
 
     constexpr char16_t zone[]{u'U', u'T', u'C'};
     constexpr char16_t pattern[]{u'y', u'y', u'y', u'y', u'-', u'M', u'M', u'-', u'd', u'd'};

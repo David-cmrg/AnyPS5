@@ -273,6 +273,20 @@ void CheckNewDisplayFunctions() {
     Require(status == U_ILLEGAL_ARGUMENT_ERROR);
 }
 
+void CheckBundledNames() {
+    const auto check = [](WrappedDisplay display, const char* locale, const char* displayLocale, std::u16string_view expected) {
+        const auto result = CallWrapper(display, locale, displayLocale, 63, U_ZERO_ERROR);
+        Require(result.status == U_ZERO_ERROR && result.length == static_cast<std::int32_t>(expected.size()));
+        Require(std::u16string_view(result.output.data()) == expected);
+    };
+    check(uloc_getDisplayName_nid_postfix, "zh_Hant_TW", "en", u"Chinese (Traditional, Taiwan)");
+    check(uloc_getDisplayLanguage_nid_postfix, "de_DE", "en", u"German");
+    check(uloc_getDisplayLanguage_nid_postfix, "de_DE", "ja", u"\u30c9\u30a4\u30c4\u8a9e");
+    check(uloc_getDisplayCountry_nid_postfix, "de_DE", "fr", u"Allemagne");
+    check(uloc_getDisplayScript_nid_postfix, "sr_Latn", "de", u"Lateinisch");
+    check(uloc_getDisplayKeyword_nid_postfix, "calendar", "en", u"Calendar");
+}
+
 std::vector<char> LoadLanguageData(const std::string& path) {
     std::ifstream file(path, std::ios::binary);
     Require(file.is_open());
@@ -331,4 +345,5 @@ int main(int argc, char** argv) {
     CheckGuestPointers();
     CheckLocaleBounds();
     CheckNewDisplayFunctions();
+    CheckBundledNames();
 }

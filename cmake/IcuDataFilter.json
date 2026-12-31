@@ -16,6 +16,9 @@
         "curr_supplemental": "include",
         "zone_tree": "include",
         "zone_supplemental": "include",
-        "unames": "include"
+        "unames": "include",
+        "lang_tree": "include",
+        "region_tree": "include",
+        "unit_tree": "include"
     }
 }
