@@ -26,6 +26,7 @@
 
 namespace {
 
+constexpr std::size_t kScriptLength = 4;
 constexpr std::int32_t kIllegalArgument = 1;
 constexpr std::int32_t kBufferOverflow = 15;
 constexpr std::int32_t kStringNotTerminated = -124;
@@ -394,10 +395,6 @@ bool ShortestSubtagIsOne(std::string_view value) {
     return shortest == 1;
 }
 
-bool IsScript(std::string_view value) {
-    return value.size() == 4 && std::all_of(value.begin(), value.end(), Alpha);
-}
-
 template<std::size_t TSize>
 std::string ShortCode(const std::array<std::pair<std::string_view, std::string_view>, TSize>& codes,
                       const std::string& value) {
@@ -456,73 +453,67 @@ struct Parts {
     bool posixVariant = false;
 };
 
+std::string VariantText(std::string_view text, bool afterAt) {
+    std::string variant;
+    for (const char part : text.substr(0, text.find_first_of(".@")))
+        variant += part == '-' || (afterAt && part == ',') ? '_' : Upper(part);
+    return variant;
+}
+
 Parts Parse(const char* locale) {
     const std::string_view input(locale);
-    const auto keyword = input.find('@');
-    const std::string_view head = input.substr(0, keyword);
+    const auto separator = [&](std::size_t at) { return at < input.size() && (input[at] == '_' || input[at] == '-'); };
+    const auto subtagEnd = [&](std::size_t at) { return std::min(input.find_first_of("_-.@", at), input.size()); };
     Parts parts;
-    if (keyword != std::string_view::npos) {
-        parts.keywords = std::string(input.substr(keyword + 1));
-        parts.posixVariant = parts.keywords.find('=') == std::string::npos;
-    }
-
-    const auto encoding = head.find('.');
-    const std::string_view base = head.substr(0, encoding);
-    if (encoding != std::string_view::npos) parts.encoding = std::string(head.substr(encoding));
-
-    std::vector<std::string> tokens;
-    std::size_t start = 0;
-    while (start <= base.size()) {
-        const auto end = base.find_first_of("_-", start);
-        tokens.emplace_back(base.substr(start, end == std::string_view::npos ? end : end - start));
-        if (end == std::string_view::npos) break;
-        start = end + 1;
-    }
-
-    std::size_t index = 1;
-    parts.language = ChangeCase(tokens.front(), false);
-    if (tokens.size() > 1 && (parts.language == "i" || parts.language == "x")) {
-        parts.language += "-" + ChangeCase(tokens[1], false);
-        index = 2;
-    }
-    const bool undetermined = parts.language == "und" && (tokens.size() > 1 || encoding == std::string_view::npos);
+    std::size_t position = subtagEnd(0);
+    const bool prefixed = position == 1 && separator(1) && (Lower(input.front()) == 'i' || Lower(input.front()) == 'x');
+    if (prefixed) position = subtagEnd(2);
+    parts.language = ChangeCase(input.substr(0, position), false);
+    if (prefixed) parts.language[1] = '-';
+    const bool undetermined = parts.language == "und" && (position == input.size() || input[position] != '.');
     if (undetermined || ChangeCase(input, false) == "root") parts.language.clear();
     if (parts.language.size() == 3) parts.language = ShortCode(Languages, parts.language);
     parts.name = parts.language;
-    if (index < tokens.size()) {
+    if (separator(position)) {
         ++parts.fields;
         parts.name += '_';
-    }
-    if (index < tokens.size() && IsScript(tokens[index])) {
-        parts.script = ChangeCase(tokens[index], false);
-        parts.script.front() = Upper(parts.script.front());
-        ++index;
-        ++parts.fields;
-        parts.name += parts.script;
-        if (index < tokens.size()) parts.name += '_';
-    }
-    const bool region = index < tokens.size() && IsRegion(tokens[index]);
-    if (region) {
-        parts.country = Region(tokens[index]);
-        ++index;
-        parts.name += parts.country;
-    }
-    if (index < tokens.size() && (!tokens[index].empty() || index + 1 == tokens.size())) ++parts.fields;
-    if (index < tokens.size()) {
-        if (!tokens[index].empty() || index + 1 == tokens.size()) parts.name += '_';
-        for (std::size_t item = index; item < tokens.size(); ++item) {
-            if (item != index) parts.name += '_';
-            parts.name += ChangeCase(tokens[item], true);
+        std::size_t letters = position + 1;
+        while (letters < input.size() && Alpha(input[letters])) ++letters;
+        if (letters - position - 1 == kScriptLength) {
+            parts.script = ChangeCase(input.substr(position + 1, kScriptLength), false);
+            parts.script.front() = Upper(parts.script.front());
+            ++parts.fields;
+            parts.name += parts.script;
+            position = letters;
+            if (separator(position)) parts.name += '_';
         }
     }
-    if (!region && index < tokens.size() && tokens[index].empty()) {
-        ++index;
-        if (index < tokens.size()) parts.variant += "_";
+    if (separator(position)) {
+        const std::size_t end = subtagEnd(position + 1);
+        const std::string_view region = input.substr(position + 1, end - position - 1);
+        if (IsRegion(region)) {
+            parts.country = Region(region);
+            parts.name += parts.country;
+            position = end;
+        }
     }
-    for (; index < tokens.size(); ++index) {
-        if (tokens[index].empty()) continue;
-        if (!parts.variant.empty() && parts.variant.back() != '_') parts.variant.push_back('_');
-        parts.variant += ChangeCase(tokens[index], true);
+    if (separator(position)) {
+        if (!separator(position + 1)) {
+            ++parts.fields;
+            parts.name += '_';
+        }
+        parts.variant = VariantText(input.substr(position + 1), false);
+        const auto at = input.find('@', position);
+        if (parts.variant.empty() && at != std::string_view::npos) parts.variant = VariantText(input.substr(at + 1), true);
+        parts.name += parts.variant;
+        if (!parts.variant.empty()) position += parts.variant.size() + 1;
+    }
+    const auto at = input.find('@', position);
+    if (position < input.size() && input[position] == '.')
+        parts.encoding = std::string(input.substr(position, at == std::string_view::npos ? at : at - position));
+    if (at != std::string_view::npos) {
+        parts.keywords = std::string(input.substr(at + 1));
+        parts.posixVariant = parts.keywords.find('=') == std::string::npos;
     }
     return parts;
 }
@@ -693,10 +684,13 @@ std::int32_t SortedKeywords(std::string_view text, std::string& output) {
 
 Parts DefaultParts(const std::string& id) {
     Parts parts = Parse(Icu::DefaultLocaleName());
-    const Parts input = Parse(id.c_str());
-    if (!input.keywords.empty()) {
-        parts.keywords = input.keywords;
-        parts.posixVariant = input.posixVariant;
+    const auto at = id.find('@');
+    const std::string_view head = std::string_view(id).substr(0, at);
+    const auto dot = head.find('.');
+    if (dot != std::string_view::npos) parts.encoding = std::string(head.substr(dot));
+    if (at != std::string::npos && at + 1 < id.size()) {
+        parts.keywords = id.substr(at + 1);
+        parts.posixVariant = parts.keywords.find('=') == std::string::npos;
     }
     return parts;
 }
@@ -747,7 +741,7 @@ std::string Icu::ResolveDefaultLocaleId(const char* locale, std::int32_t* status
     const std::string id = FromLanguageTag(locale, status);
     if (*status > 0 || !Icu::DefaultLocaleId(id.c_str())) return id;
     std::int32_t failure = 0;
-    std::string canonical = CanonicalName(DefaultParts(id), Parse(id.c_str()), failure);
+    std::string canonical = CanonicalName(DefaultParts(id), Parts{}, failure);
     if (failure > 0) *status = failure;
     return canonical;
 }
@@ -788,11 +782,9 @@ std::int32_t APS5_VABI uloc_getBaseName(const char* locale, char* result,
         return length;
     }
     if (Icu::DefaultLocaleId(id.c_str())) {
-        Parts parts = Parse(Icu::DefaultLocaleName());
-        const Parts input = Parse(id.c_str());
-        if (!input.encoding.empty()) parts.encoding = input.encoding;
-        std::string name = BaseName(parts);
-        if (input.posixVariant) name += "@" + input.keywords;
+        std::string name = BaseName(DefaultParts(id));
+        const auto at = id.find('@');
+        if (at != std::string::npos && id.find('=', at) == std::string::npos) name += id.substr(at);
         const std::int32_t length = WriteGuest(name, result, capacity, &local, __func__);
         WriteStatus(status, incoming, local, __func__);
         return length;
@@ -881,9 +873,10 @@ std::int32_t APS5_VABI uloc_canonicalize(const char* locale, char* result,
         WriteStatus(status, incoming, local, __func__);
         return length;
     }
-    const Parts own = Parse(id.c_str());
+    const bool defaulted = Icu::DefaultLocaleId(id.c_str());
+    const Parts own = defaulted ? Parts{} : Parse(id.c_str());
     std::int32_t failure = 0;
-    const std::string canonical = CanonicalName(Icu::DefaultLocaleId(id.c_str()) ? DefaultParts(id) : own, own, failure);
+    const std::string canonical = CanonicalName(defaulted ? DefaultParts(id) : own, own, failure);
     if (failure > 0) {
         local = failure;
         const std::int32_t length = WriteUnterminated(canonical, result, capacity, __func__);

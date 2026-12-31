@@ -307,6 +307,7 @@ int main() {
     Check(uloc_getScript, true, {
         {"en_US", ""}, {"zh_Hant_TW", "Hant"}, {"eN_LatN_us", "Latn"},
         {"sr_Latn_RS@currency=EUR", "Latn"}, {"_US", ""}, {"i-klingon-Latn-DE", "Latn"},
+        {"nb_Hira150", "Hira"}, {"he_latn;CN", "Latn"}, {"en_Latn1_US", "Latn"}, {"en_Latin", ""}, {"en_Lat1", ""},
     });
     Check(uloc_getBaseName, false, {
         {"en-US", "en_US"}, {"en_US_POSIX", "en_US_POSIX"},
@@ -330,6 +331,9 @@ int main() {
         {"no@ny", "no@ny"}, {"no-no.utf32@B", "no_NO.utf32@B"}, {"qz-qz@Euro", "qz_QZ@Euro"},
         {"en_GB@EURO", "en_GB@EURO"}, {"no-no-ny.utf8@B", "no_NO_NY.utf8@B"}, {"mr@", "mr@"},
         {"en@a;b", "en@a;b"}, {"en@a;b=c", "en"}, {"en@currency=EUR", "en"},
+        {"nb_Hira150", "nb_Hira"}, {"en_Latn1_US", "en_Latn"}, {"en_Latn1.utf8", "en_Latn"},
+        {"no_NO_.utf8", "no_NO_"}, {"no__.utf8", "no__.utf8"}, {"no_@a=b", "no__A=B"},
+        {"no_NO_.utf8@a=b", "no_NO_A=B"}, {"sr_Latn_@a-b,c=d", "sr_Latn__A_B_C=D"}, {"en_USA_@posix", "en_US_POSIX"},
     });
     Check(uloc_canonicalize, false, {
         {"EN-us", "en_US"}, {"eN_LatN_us", "en_Latn_US"},
@@ -356,6 +360,8 @@ int main() {
         {"art@lojban", "jbo"}, {"zh@yue", "zh__YUE"}, {"en@a;b", "en__A;B"},
         {"en@a-b,c", "en__A_B_C"}, {"en@foo.bar", "en__FOO"}, {"en@foo@bar", "en__FOO"}, {"@FOO", "__FOO"},
         {"en-12", "en_12"}, {"en__US", "en__US"},
+        {"nb_Hira150", "nb_Hira"}, {"en_Latn1.utf8@a=b", "en_Latn@a=b"}, {"no_@a=b", "no__A=B"},
+        {"no_NO_.utf8@a=b", "no_NO_A=B@a=b"}, {"sr_Latn_US_@a=b", "sr_Latn_US_A=B"},
         {"en-u-attr2-attr1", "en@attribute=attr1-attr2"}, {"de-DE-x-ab", "de_DE@x=ab"},
         {"en-u-ca-buddhist", "en@calendar=buddhist"}, {"en-u-ca-gregory-nu-thai", "en@calendar=gregorian;numbers=thai"},
         {"de-DE-u-co-phonebk", "de_DE@collation=phonebook"}, {"en-US-u-va-posix", "en_US_POSIX"},
@@ -395,6 +401,7 @@ int main() {
         {"i-default.utf8", defaultName.c_str()},
         {"i-default@currency=EUR", defaultWithKeyword.c_str()},
         {"i-default@foo", defaultCanonicalVariant.c_str()},
+        {"i-default_Latn_US_BAR@foo", defaultCanonicalVariant.c_str()},
         {"i-default-extra@currency=EUR", defaultWithKeyword.c_str()},
         {"i-default@currency=EUR;collation=phonebook", defaultWithKeywords.c_str()},
     });
