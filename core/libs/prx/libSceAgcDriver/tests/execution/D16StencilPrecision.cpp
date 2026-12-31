@@ -222,6 +222,7 @@ struct StepSpec {
     float minDepth = 0.0f;
     float maxDepth = 1.0f;
     bool negativeOneToOne = false;
+    bool earlyDiscard = false;
 };
 
 struct CaseSpec {
@@ -913,6 +914,8 @@ std::uint32_t ExecuteStep(AgcDriver::VulkanDevice& device, const Context& contex
     state.minDepthBounds = step.minDepthBounds;
     state.maxDepthBounds = step.maxDepthBounds;
     state.depthClamp = step.depthClamp;
+    state.pixelEarlyZ = step.earlyDiscard;
+    state.pixelKill = step.earlyDiscard;
     state.depthBias = step.depthBias;
     state.depthBiasConstant = step.depthBiasConstant;
     state.depthBiasSlope = step.depthBiasSlope;
@@ -940,48 +943,20 @@ std::uint32_t ExecuteStep(AgcDriver::VulkanDevice& device, const Context& contex
     return covered;
 }
 
-void VerifyEarlyFragmentTestsMemoryWriteRefusal(AgcDriver::VulkanDevice& device, const Context& context, const Shaders& baseShaders) {
-    if (HostDepthFormat(context, VK_FORMAT_D16_UNORM_S8_UINT) == VK_FORMAT_D16_UNORM_S8_UINT) return;
-    ShaderRecompiler::RecompileResult earlyWritePixel = baseShaders.pixel;
-    const auto words = earlyWritePixel.spirv.Words();
-    std::uint32_t entryPointId = 0u;
-    bool hasEarly = false;
-    for (std::size_t cursor = 5; cursor < words.size();) {
-        const auto count = words[cursor] >> 16u;
-        const auto op = words[cursor] & 0xffffu;
-        if (op == 15u && count >= 3u) entryPointId = words[cursor + 2];
-        if (op == 16u && count >= 3u && words[cursor + 2] == 9u) hasEarly = true;
-        if (op == 54u) break;
-        cursor += count;
+const char* FormatName(VkFormat format) {
+    switch (format) {
+    case VK_FORMAT_D16_UNORM_S8_UINT: return "VK_FORMAT_D16_UNORM_S8_UINT";
+    case VK_FORMAT_D24_UNORM_S8_UINT: return "VK_FORMAT_D24_UNORM_S8_UINT";
+    case VK_FORMAT_D32_SFLOAT_S8_UINT: return "VK_FORMAT_D32_SFLOAT_S8_UINT";
+    default: return "OTHER";
     }
-    if (!hasEarly && entryPointId != 0u) {
-        std::vector<std::uint32_t> patched;
-        patched.reserve(words.size() + 3u);
-        for (std::size_t cursor = 0; cursor < words.size();) {
-            if (cursor < 5u) {
-                patched.push_back(words[cursor++]);
-                continue;
-            }
-            const auto count = words[cursor] >> 16u;
-            const auto op = words[cursor] & 0xffffu;
-            patched.insert(patched.end(), words.begin() + static_cast<std::ptrdiff_t>(cursor), words.begin() + static_cast<std::ptrdiff_t>(cursor + count));
-            if (op == 15u) {
-                patched.insert(patched.end(), {(3u << 16u) | 16u, entryPointId, 9u});
-            }
-            cursor += count;
-        }
-        earlyWritePixel.spirv = std::move(patched);
-    }
-    ShaderRecompiler::DescriptorBinding storageBinding{};
-    storageBinding.role = ShaderRecompiler::DescriptorRole::GuestBuffers;
-    storageBinding.kind = ShaderRecompiler::DescriptorKind::StorageBuffer;
-    storageBinding.count = 1u;
-    storageBinding.bufferWritten = {true};
-    earlyWritePixel.bindings.push_back(std::move(storageBinding));
+}
 
+void RequireEarlyTestsRefused(AgcDriver::VulkanDevice& device, const Context& context, const Shaders& baseShaders, ShaderRecompiler::RecompileResult pixel, std::string_view refusal) {
+    pixel.spirv = AgcDriver::Graphics::WithEarlyFragmentTests(pixel.spirv.Words());
     const std::array<CompiledShader, 2> shaders{{
         {ShaderStage::Vertex, &baseShaders.vertex, 0},
-        {ShaderStage::Fragment, &earlyWritePixel, PixelPushOffset(baseShaders.vertexPush, device.Target())}
+        {ShaderStage::Fragment, &pixel, PixelPushOffset(baseShaders.vertexPush, device.Target())}
     }};
     constexpr VkExtent2D extent{Width, Height};
     State state{};
@@ -1007,9 +982,40 @@ void VerifyEarlyFragmentTestsMemoryWriteRefusal(AgcDriver::VulkanDevice& device,
     try {
         const AgcDriver::Graphics::Pipeline pipeline(context, state, vertexInput, setLayouts, shaders);
     } catch (const std::runtime_error& error) {
-        threw = std::string_view(error.what()).find("early fragment tests with memory writes on a 16-bit depth target with stencil") != std::string_view::npos;
+        threw = std::string_view(error.what()).find(refusal) != std::string_view::npos;
     }
-    Require(threw, "early fragment tests with memory writes and depthTest enabled on a fallback D16_UNORM_S8_UINT target must throw");
+    Require(threw, std::string(refusal) + " and depthTest enabled on a fallback D16_UNORM_S8_UINT target must throw");
+}
+
+void VerifyEarlyFragmentTestsRefusals(AgcDriver::VulkanDevice& device, const Context& context, const Shaders& baseShaders, std::span<const FragExportShader> fragShaders) {
+    if (HostDepthFormat(context, VK_FORMAT_D16_UNORM_S8_UINT) == VK_FORMAT_D16_UNORM_S8_UINT) return;
+    auto writingPixel = baseShaders.pixel;
+    ShaderRecompiler::DescriptorBinding storageBinding{};
+    storageBinding.role = ShaderRecompiler::DescriptorRole::GuestBuffers;
+    storageBinding.kind = ShaderRecompiler::DescriptorKind::StorageBuffer;
+    storageBinding.count = 1u;
+    storageBinding.bufferWritten = {true};
+    writingPixel.bindings.push_back(std::move(storageBinding));
+    RequireEarlyTestsRefused(device, context, baseShaders, std::move(writingPixel), "early fragment tests with memory writes on a 16-bit depth target with stencil");
+    RequireEarlyTestsRefused(device, context, baseShaders, fragShaders.front().pixel, "early fragment tests with an exported depth on a 16-bit depth target with stencil");
+}
+
+void VerifyEarlyDiscardRefusal(AgcDriver::VulkanDevice& device, const Context& context, const Shaders& baseShaders, std::span<const FragExportShader> fragShaders) {
+    const bool fallback = HostDepthFormat(context, VK_FORMAT_D16_UNORM_S8_UINT) != VK_FORMAT_D16_UNORM_S8_UINT;
+    for (const bool writes : {true, false}) {
+        CaseSpec testCase;
+        StepSpec step;
+        step.depthWrite = writes;
+        step.earlyDiscard = true;
+        bool threw = false;
+        try {
+            ExecuteStep(device, context, baseShaders, fragShaders, testCase, step);
+        } catch (const std::runtime_error& error) {
+            threw = std::string_view(error.what()).find("discards after early tests that write depth or stencil") != std::string_view::npos;
+            if (!threw) throw;
+        }
+        Require(threw == (fallback && writes), std::string("a pixel shader that discards after early tests was ") + (threw ? "refused" : "accepted") + (writes ? " with" : " without") + " depth writes on " + FormatName(HostDepthFormat(context, VK_FORMAT_D16_UNORM_S8_UINT)));
+    }
 }
 
 VKAPI_ATTR void VKAPI_CALL FormatPropertiesWithoutD16S8(VkPhysicalDevice, VkFormat format, VkFormatProperties* properties) {
@@ -1034,15 +1040,6 @@ VKAPI_ATTR void VKAPI_CALL ForwardSparseImageFormatProperties(VkPhysicalDevice, 
     RealSparseImageFormatProperties(RealPhysical, format, type, samples, usage, tiling, count, properties);
 }
 
-const char* FormatName(VkFormat format) {
-    switch (format) {
-    case VK_FORMAT_D16_UNORM_S8_UINT: return "VK_FORMAT_D16_UNORM_S8_UINT";
-    case VK_FORMAT_D24_UNORM_S8_UINT: return "VK_FORMAT_D24_UNORM_S8_UINT";
-    case VK_FORMAT_D32_SFLOAT_S8_UINT: return "VK_FORMAT_D32_SFLOAT_S8_UINT";
-    default: return "OTHER";
-    }
-}
-
 struct ModeResult {
     std::size_t passed = 0;
     std::size_t failed = 0;
@@ -1057,7 +1054,8 @@ ModeResult RunMode(AgcDriver::VulkanDevice& device, const Context& context, std:
 
     const VkFormat hostFormat = HostDepthFormat(context, VK_FORMAT_D16_UNORM_S8_UINT);
     Require(hostFormat == expectedHostFormat, std::string("mode ") + std::string(modeName) + " selected " + FormatName(hostFormat) + ", expected " + FormatName(expectedHostFormat));
-    VerifyEarlyFragmentTestsMemoryWriteRefusal(device, context, baseShaders);
+    VerifyEarlyFragmentTestsRefusals(device, context, baseShaders, fragShaders);
+    VerifyEarlyDiscardRefusal(device, context, baseShaders, fragShaders);
     std::printf("=== Mode: %.*s (HostDepthFormat(D16_UNORM_S8_UINT) = %s) ===\n", static_cast<int>(modeName.size()), modeName.data(), FormatName(hostFormat));
     std::fflush(stdout);
 

@@ -689,6 +689,7 @@ std::vector<std::uint32_t> QuantizeFragmentDepth16(const CompiledShader& shader,
         cursor += count;
     }
     Require(entryPointId != 0, "fragment SPIR-V has no entry point");
+    Require(!earlyFragmentTests || fragDepthVar == 0, "early fragment tests with an exported depth on a 16-bit depth target with stencil that the device stores in another depth format are not implemented");
     Require(!earlyFragmentTests || !ShadersWriteMemory(std::span(&shader, 1)), "early fragment tests with memory writes on a 16-bit depth target with stencil that the device stores in another depth format are not implemented");
     std::uint32_t nextId = words[3];
     const bool needGlslStd450 = glslStd450Id == 0;
@@ -1073,6 +1074,11 @@ std::atomic<void (*)()> handoverRunningHookForTest{nullptr};
 std::atomic<std::uint64_t> pipelinesConstructed{0};
 std::atomic<std::uint64_t> pipelinesConstructedForRequests{0};
 
+}
+
+void ValidateDepth16EarlyTests(const Context& context, const State& state) {
+    if (!state.pixelEarlyZ || !state.pixelKill || !DepthStencilWrites(state)) return;
+    Require(!QuantizesDepth16(context, state), "a pixel shader that discards after early tests that write depth or stencil is not implemented on a 16-bit depth target with stencil that the device stores in another depth format");
 }
 
 GraphicsStageCreateInfos GraphicsStageInfos(const Context& context, const State& state, std::span<const CompiledShader> shaders) {

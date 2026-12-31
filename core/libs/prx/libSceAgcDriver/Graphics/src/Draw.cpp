@@ -2446,6 +2446,7 @@ DrawPlan planDraw(const Context& context, const State& state, const Pm4::DrawPar
         ValidateSampleMask(context, state, shaders);
     }
     ValidateLeadingSamples(state, shaders);
+    ValidateDepth16EarlyTests(context, state);
     if (state.depthAnchorSamples != 0) {
         const auto* recorder = Recorder::Active();
         Require(recorder == nullptr || !recorder->CountsDraw(state.countsSamples), "a depth target with fewer samples than the rasterizer is unsupported for color-writing draws while occlusion queries count samples: the draw would count at the rasterizer's sample count instead of the depth target's");
