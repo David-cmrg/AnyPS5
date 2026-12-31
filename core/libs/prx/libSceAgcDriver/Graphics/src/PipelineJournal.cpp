@@ -347,7 +347,7 @@ void decodeState(Reader& reader, State& state) {
     state.primitiveRestart = reader.Bool();
     state.negativeOneToOne = reader.Bool();
     state.depthClamp = reader.Raw<RasterDepthClamp>();
-    if (state.depthClamp > RasterDepthClamp::WithClip) reader.Fail();
+    if (state.depthClamp > RasterDepthClamp::Unbounded) reader.Fail();
     state.conservativeRasterization = reader.Enum(VK_CONSERVATIVE_RASTERIZATION_MODE_UNDERESTIMATE_EXT);
     state.cullMode = reader.U32();
     state.polygonMode = reader.Enum(VK_POLYGON_MODE_POINT);

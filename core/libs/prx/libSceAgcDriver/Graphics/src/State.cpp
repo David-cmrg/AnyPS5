@@ -24,6 +24,7 @@
 #include <limits>
 #include <span>
 #include <array>
+#include <atomic>
 #include <sstream>
 #include <string_view>
 #include <spirv/unified1/spirv.hpp>
@@ -1868,7 +1869,7 @@ void ApplyDepthBoundsEmulation(const Context& context, State& state, const Shade
 }
 
 void ApplyNativeRasterDepthClamp(const Context& context, const Registers& registers, State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel) {
-    if (state.depthClamp == RasterDepthClamp::WithoutClip) return;
+    if (state.depthClamp == RasterDepthClamp::WithoutClip || state.depthClamp == RasterDepthClamp::Unbounded) return;
     state.depthClamp = RasterDepthClamp::Disabled;
     if (!state.depthBias || pixel.depthExportEnable || !context.depthClamp || !context.depthClipEnable) return;
     const auto overrideControl = find(registers, 0x003);
@@ -1886,6 +1887,39 @@ void ApplyNativeRasterDepthClamp(const Context& context, const Registers& regist
     state.depthClamp = RasterDepthClamp::WithClip;
 }
 
+static std::pair<float, float> RepresentableDepthClamp(const Context& context, const State& state) {
+    if (context.depthRangeUnrestricted) return {state.depthClampMin, state.depthClampMax};
+    const std::pair range{std::clamp(state.depthClampMin, 0.0f, 1.0f), std::clamp(state.depthClampMax, 0.0f, 1.0f)};
+    const bool floatDepth = state.depth.has_value() && (state.depth->format == VK_FORMAT_D32_SFLOAT || state.depth->format == VK_FORMAT_D32_SFLOAT_S8_UINT);
+    if (range != std::pair{state.depthClampMin, state.depthClampMax} && floatDepth && (state.depthWrite || state.depthTest)) {
+        static bool reported = false;
+        if (!reported) {
+            reported = true;
+            std::fprintf(stderr, "[gpu] viewport depth clamp bounds [%g, %g] on a float depth target are clipped to [0, 1]: the device has no VK_EXT_depth_range_unrestricted\n", state.depthClampMin, state.depthClampMax);
+        }
+    }
+    return range;
+}
+
+void ApplyDepthClampRange(const Context& context, State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel) {
+    if (state.depthClamp != RasterDepthClamp::WithoutClip) return;
+    if (pixel.depthExportEnable && !pixel.earlyZ && !pixel.posZ && pixel.conservativeZExport == ShaderRecompiler::ConservativeZExport::AnyZ) {
+        const auto [low, high] = RepresentableDepthClamp(context, state);
+        for (std::uint32_t index = 0; index < ViewportCount(state); ++index) {
+            auto& viewport = index == 0 ? state.viewport : state.extraViewports[index - 1];
+            viewport.minDepth = low;
+            viewport.maxDepth = high;
+        }
+        return;
+    }
+    if (!state.depth || !(state.depthTest || state.depthWrite)) return;
+    const auto [low, high] = std::minmax(state.viewport.minDepth, state.viewport.maxDepth);
+    static std::atomic<bool> reported{false};
+    if (low != high && (low != state.depthClampMin || high != state.depthClampMax) && !reported.exchange(true)) {
+        std::fprintf(stderr, "[gpu] depth is clamped to the viewport's range [%g, %g] instead of the console's clamp bounds [%g, %g]\n", low, high, state.depthClampMin, state.depthClampMax);
+    }
+}
+
 void ApplyDepthRemap(const Context& context, State& state) {
     if (context.depthRangeUnrestricted || DepthWithinUnitRange(state)) return;
     Require(state.extraViewports.empty(), "viewport depth outside [0, 1] is remapped for a single viewport only");
@@ -1893,16 +1927,7 @@ void ApplyDepthRemap(const Context& context, State& state) {
     const bool tessellation = state.stages.path == ShaderPath::Tessellation && state.stages.tessellation.has_value();
     Require((vertex || tessellation) && !state.stages.mesh, "viewport depth outside [0, 1] is remapped on the vertex and tessellation paths only");
     Require(context.depthClamp, "viewport depth outside [0, 1] needs depth clamping to stand in for the console's clamp");
-    const float clampMin = std::clamp(state.depthClampMin, 0.0f, 1.0f);
-    const float clampMax = std::clamp(state.depthClampMax, 0.0f, 1.0f);
-    const bool floatDepth = state.depth.has_value() && (state.depth->format == VK_FORMAT_D32_SFLOAT || state.depth->format == VK_FORMAT_D32_SFLOAT_S8_UINT);
-    if ((clampMin != state.depthClampMin || clampMax != state.depthClampMax) && floatDepth && (state.depthWrite || state.depthTest)) {
-        static bool reported = false;
-        if (!reported) {
-            reported = true;
-            std::fprintf(stderr, "[gpu] viewport depth clamp bounds [%g, %g] on a float depth target are clipped to [0, 1]: the device has no VK_EXT_depth_range_unrestricted\n", state.depthClampMin, state.depthClampMax);
-        }
-    }
+    const auto [clampMin, clampMax] = RepresentableDepthClamp(context, state);
     const float range = clampMax - clampMin;
     const float scale = range > 0.0f ? state.depthScale / range : state.depthScale;
     const float offset = range > 0.0f ? (state.depthOffset - clampMin) / range : state.depthOffset;
@@ -2149,7 +2174,9 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     const auto viewportControl = read(cx, 0x206);
     if (viewportControl != 0x43fu && viewportControl != 0u) throw std::runtime_error(vteMessage(viewportControl));
     zero(cx, 0x204, clipControlMask(cx), "a PA_CL_CLIP_CNTL flag");
-    result.depthClamp = (read(cx, 0x204) & 0x0c000000u) != 0 ? RasterDepthClamp::WithoutClip : RasterDepthClamp::Disabled;
+    const auto depthOverride = find(cx, 0x003);
+    const bool clampDisabled = depthOverride != cx.end() && (depthOverride->second & (1u << 16u)) != 0;
+    if ((read(cx, 0x204) & 0x0c000000u) != 0) result.depthClamp = clampDisabled ? RasterDepthClamp::Unbounded : RasterDepthClamp::WithoutClip;
     result.negativeOneToOne = (read(cx, 0x204) & 0x80000u) == 0;
     const auto raster = read(cx, 0x205);
     // Bits 5-10 give the front/back polygon type (2 = filled triangles), which POLY_MODE (bit 3) turns on
@@ -2308,8 +2335,8 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         Require(readFloat(cx, 0xb4) <= readFloat(cx, 0xb5), "inverted viewport depth clamp bounds");
         result.depthScale = zs;
         result.depthOffset = zo;
-        result.depthClampMin = readFloat(cx, 0xb4);
-        result.depthClampMax = readFloat(cx, 0xb5);
+        result.depthClampMin = clampDisabled ? -std::numeric_limits<float>::infinity() : readFloat(cx, 0xb4);
+        result.depthClampMax = clampDisabled ? std::numeric_limits<float>::infinity() : readFloat(cx, 0xb5);
         result.viewport = collapsed ? VkViewport{xo, yo, 1, 1, minDepth, maxDepth} : VkViewport{xo - xs, yo - ys, 2 * xs, 2 * ys, minDepth, maxDepth};
     }
     if (const auto renderControl = find(cx, 0x000); result.depth && renderControl != cx.end() && (renderControl->second & 1u) != 0) {

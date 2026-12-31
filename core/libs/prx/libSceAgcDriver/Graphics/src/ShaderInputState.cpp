@@ -32,6 +32,7 @@ constexpr std::uint32_t spiPsInputAddr = 0x1B4;
 constexpr std::uint32_t spiPsInControl = 0x1B6;
 constexpr std::uint32_t spiBarycCntl = 0x1B8;
 constexpr std::uint32_t dbShaderControl = 0x203;
+constexpr std::uint32_t dbRenderControl = 0x000;
 constexpr std::uint32_t dbRenderOverride = 0x003;
 constexpr std::uint32_t paScVportZmin0 = 0x0B4;
 constexpr std::uint32_t paScVportZmax0 = 0x0B5;
@@ -176,7 +177,12 @@ ShaderRecompiler::ShaderPixelStageInfo DecodePixelStageInfo(const Registers& con
         targetOutputMode[i] = static_cast<std::uint8_t>((colFormat >> (4u * i)) & 0xFu);
     }
     const bool pixelKillEnable = ((shaderControl >> 6u) & 0x1u) != 0;
-    const bool depthExportEnable = (shaderControl & 0x1u) != 0;
+    bool depthExportEnable = (shaderControl & 0x1u) != 0;
+    if (depthExportEnable) {
+        NoteRegisterRead(RegisterBank::Context, dbRenderControl);
+        const auto renderControl = context.find(dbRenderControl);
+        depthExportEnable = renderControl == context.end() || (renderControl->second & 0x1u) == 0;
+    }
     float depthExportMin = 0.0f;
     float depthExportMax = 1.0f;
     if (depthExportEnable) {

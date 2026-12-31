@@ -615,7 +615,9 @@ bool QuantizesDepth16(const Context& context, const State& state) {
 }
 
 RasterDepthClamp EffectiveDepthClamp(const Context& context, const State& state) {
+    if (state.depthClamp == RasterDepthClamp::Unbounded && context.depthClipEnable) return RasterDepthClamp::Unbounded;
     if (!context.depthClamp) return RasterDepthClamp::Disabled;
+    if (state.depthClamp == RasterDepthClamp::Unbounded) return RasterDepthClamp::WithoutClip;
     if (state.depthClamp == RasterDepthClamp::WithClip && (!context.depthClipEnable || QuantizesDepth16(context, state))) return RasterDepthClamp::Disabled;
     return state.depthClamp;
 }
@@ -1330,10 +1332,10 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
             }
         }
         const auto clamp = EffectiveDepthClamp(context, state);
-        raster.depthClampEnable = clamp != RasterDepthClamp::Disabled;
+        raster.depthClampEnable = clamp == RasterDepthClamp::WithoutClip || clamp == RasterDepthClamp::WithClip;
         VkPipelineRasterizationDepthClipStateCreateInfoEXT primitiveClip{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT};
-        if (clamp == RasterDepthClamp::WithClip) {
-            primitiveClip.depthClipEnable = VK_TRUE;
+        if (clamp == RasterDepthClamp::WithClip || clamp == RasterDepthClamp::Unbounded) {
+            primitiveClip.depthClipEnable = clamp == RasterDepthClamp::WithClip ? VK_TRUE : VK_FALSE;
             raster.pNext = &primitiveClip;
         }
         Require(!state.depthBiasPerFace || (depthBias && state.cullMode == VK_CULL_MODE_NONE), "per-face depth bias needs both faces rasterized");

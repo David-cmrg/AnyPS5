@@ -177,7 +177,7 @@ struct DepthTarget {
     }
 };
 
-enum class RasterDepthClamp : std::uint8_t { Disabled = 0, WithoutClip = 1, WithClip = 2 };
+enum class RasterDepthClamp : std::uint8_t { Disabled = 0, WithoutClip = 1, WithClip = 2, Unbounded = 3 };
 
 struct State {
     ShaderStages stages;
@@ -285,6 +285,7 @@ void ApplyInstanceStepRate(const State& state, ShaderRecompiler::ShaderVertexSta
 State DecodeState(const QueueState& queue, bool vertexWorkgroup = false);
 void ApplyNativeRasterDepthClamp(const Context& context, const Registers& registers, State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel);
 void ApplyDepthRemap(const Context& context, State& state);
+void ApplyDepthClampRange(const Context& context, State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel);
 void ApplyViewportIndex(const Context& context, State& state);
 inline std::uint32_t ViewportCount(const State& state) { return 1u + static_cast<std::uint32_t>(state.extraViewports.size()); }
 void ApplyDepthBoundsEmulation(const Context& context, State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel);

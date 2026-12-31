@@ -6860,6 +6860,56 @@ void quadPixelMaskTests() {
     expectFailure([&] { static_cast<void>(AgcDriver::Graphics::WithEarlyFragmentTests(std::span(module).first(5))); }, "fragment SPIR-V has no entry point");
 }
 
+void DepthClampRangeTests() {
+    using AgcDriver::Graphics::RasterDepthClamp;
+    auto queue = makeState();
+    queue.context[0x204] = 0x0c080000u;
+    queue.context[0x113] = std::bit_cast<std::uint32_t>(0.5f);
+    queue.context[0x114] = std::bit_cast<std::uint32_t>(0.25f);
+    queue.context[0xb4] = std::bit_cast<std::uint32_t>(0.125f);
+    queue.context[0xb5] = std::bit_cast<std::uint32_t>(1.5f);
+    const auto range = [](const auto& state) { return std::pair{state.viewport.minDepth, state.viewport.maxDepth}; };
+    AgcDriver::Graphics::Context unrestricted{};
+    unrestricted.depthRangeUnrestricted = true;
+    ShaderRecompiler::ShaderPixelStageInfo exporting{};
+    exporting.depthExportEnable = true;
+    const auto decoded = AgcDriver::Graphics::DecodeState(queue);
+    Require(decoded.depthClamp == RasterDepthClamp::WithoutClip && range(decoded) == std::pair{0.25f, 0.75f}, "a draw without depth clipping did not decode as clamped");
+    auto exported = decoded;
+    AgcDriver::Graphics::ApplyDepthClampRange(unrestricted, exported, exporting);
+    Require(range(exported) == std::pair{0.125f, 1.5f}, "an exported depth is not clamped to the console's clamp range");
+    auto limited = decoded;
+    AgcDriver::Graphics::ApplyDepthClampRange({}, limited, exporting);
+    Require(range(limited) == std::pair{0.125f, 1.0f}, "the clamp range of an exported depth leaves [0, 1] on a device that needs it");
+    const auto kept = [&](auto change, const std::string& name) {
+        auto pixel = exporting;
+        auto state = decoded;
+        change(pixel, state);
+        AgcDriver::Graphics::ApplyDepthClampRange(unrestricted, state, pixel);
+        Require(range(state) == std::pair{0.25f, 0.75f}, name + " changed the viewport's depth range");
+    };
+    kept([](auto& pixel, auto&) { pixel.depthExportEnable = false; }, "a draw that exports no depth");
+    kept([](auto& pixel, auto&) { pixel.earlyZ = true; }, "an exported depth after early tests");
+    kept([](auto& pixel, auto&) { pixel.posZ = true; }, "a pixel shader that reads its depth");
+    kept([](auto& pixel, auto&) { pixel.conservativeZExport = ShaderRecompiler::ConservativeZExport::LessThanZ; }, "a conservative depth export");
+    kept([](auto&, auto& state) { state.depthClamp = RasterDepthClamp::Disabled; }, "a draw with depth clipping");
+    queue.context[0x003] = 0x10000u;
+    const auto unbounded = AgcDriver::Graphics::DecodeState(queue);
+    Require(unbounded.depthClamp == RasterDepthClamp::Unbounded, "DISABLE_VIEWPORT_CLAMP without depth clipping did not decode as unbounded");
+    kept([&](auto&, auto& state) { state = unbounded; }, "an unbounded draw");
+    auto native = unbounded;
+    AgcDriver::Graphics::ApplyNativeRasterDepthClamp(unrestricted, queue.context, native, exporting);
+    Require(native.depthClamp == RasterDepthClamp::Unbounded, "an unbounded draw lost its depth clamp mode");
+    queue.context[0x113] = std::bit_cast<std::uint32_t>(2.0f);
+    auto remapped = AgcDriver::Graphics::DecodeState(queue);
+    AgcDriver::Graphics::Context remapping{};
+    remapping.depthClamp = true;
+    AgcDriver::Graphics::ApplyDepthRemap(remapping, remapped);
+    Require(range(remapped) == std::pair{0.0f, 1.0f} && remapped.depthRemap.scale == 2.0f && remapped.depthRemap.offset == 0.25f, "a remapped draw without the viewport clamp is clamped to PA_SC_VPORT_ZMIN and ZMAX");
+    queue.context[0x204] = 0x80000u;
+    Require(AgcDriver::Graphics::DecodeState(queue).depthClamp == RasterDepthClamp::Disabled, "a draw with depth clipping decoded a depth clamp");
+}
+
 void DepthRemapTests() {
     using AgcDriver::Graphics::RasterDepthClamp;
     auto queue = makeState();
@@ -20163,7 +20213,7 @@ void pipelineJournalTests(bool longPath = false, bool extended = false, bool pri
         GraphicsPipelineRecipe decoded;
         Require(DecodeGraphicsPipelineRecipe(bytes, decoded), "the recipe does not decode");
         Require(EncodeGraphicsPipelineRecipe(decoded) == bytes, "the recipe does not round-trip byte for byte");
-        for (auto mode : {RasterDepthClamp::WithoutClip, RasterDepthClamp::WithClip}) {
+        for (auto mode : {RasterDepthClamp::WithoutClip, RasterDepthClamp::WithClip, RasterDepthClamp::Unbounded}) {
             auto clampState = state;
             clampState.depthClamp = mode;
             const auto clamped = EncodeGraphicsPipelineRecipe(MakeGraphicsPipelineRecipe(clampState, input, layouts.View(), shaders, VK_IMAGE_LAYOUT_GENERAL));
@@ -22729,6 +22779,7 @@ int main(int argc, char** argv) {
         hardwareScreenOffsetTests();
         srgb8TargetTests();
         DepthClipTests();
+        DepthClampRangeTests();
         DepthRemapTests();
         DepthBoundsEmulationTests();
         ReadOnlyDepthBoundsComparisonTests();
