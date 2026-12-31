@@ -409,7 +409,10 @@ public:
         bool changed = true;
         while (changed) {
             changed = fold();
-            if (!controlFlowSettled) changed |= prune();
+            if (!controlFlowSettled && prune()) {
+                changed = true;
+                pruned = true;
+            }
             changed |= propagateCopies();
             if (!changed) {
                 removeUnreachableBlocks();
@@ -421,6 +424,7 @@ public:
                 changed = reuseValues();
             }
         }
+        if (pruned) orderBlocks();
         removeUncalledFunctions();
         removeDeadComputations();
         removeUnreachableBlocks();
@@ -898,6 +902,78 @@ private:
         return changed;
     }
 
+    void orderBlocks() {
+        struct Block {
+            std::size_t first;
+            std::size_t end;
+            std::vector<std::uint32_t> targets;
+        };
+        IdTable<std::size_t> positions;
+        positions.Reset(bound);
+        IdSet reachable;
+        reachable.Reset(bound);
+        IdSet preceded;
+        preceded.Reset(bound);
+        std::vector<Block> blocks;
+        const auto label = [&](std::size_t position) { return instructions[blocks[position].first].at(1); };
+        const auto orderFunction = [&]() {
+            std::vector<std::uint32_t> pending{label(0u)};
+            while (!pending.empty()) {
+                const auto id = pending.back();
+                pending.pop_back();
+                if (!reachable.insert(id)) continue;
+                const auto& targets = blocks[positions.at(id)].targets;
+                pending.insert(pending.end(), targets.begin(), targets.end());
+            }
+            std::vector<std::size_t> order;
+            std::vector<bool> deferred(blocks.size(), false);
+            std::vector<std::size_t> placing;
+            preceded.insert(label(0u));
+            for (std::size_t position = 0; position < blocks.size(); ++position) {
+                if (reachable.contains(label(position)) && !preceded.contains(label(position))) {
+                    deferred[position] = true;
+                    continue;
+                }
+                placing.push_back(position);
+                while (!placing.empty()) {
+                    const auto placed = placing.back();
+                    placing.pop_back();
+                    order.push_back(placed);
+                    if (!reachable.contains(label(placed))) continue;
+                    for (const auto target : blocks[placed].targets) {
+                        preceded.insert(target);
+                        const auto waiting = positions.at(target);
+                        if (!deferred[waiting]) continue;
+                        deferred[waiting] = false;
+                        placing.push_back(waiting);
+                    }
+                }
+            }
+            if (std::ranges::is_sorted(order)) return;
+            std::vector<Instruction> ordered;
+            for (const auto position : order) {
+                for (auto index = blocks[position].first; index < blocks[position].end; ++index) ordered.push_back(std::move(instructions[index]));
+            }
+            std::ranges::move(ordered, instructions.begin() + static_cast<std::ptrdiff_t>(blocks.front().first));
+        };
+        for (std::size_t index = 0; index < instructions.size(); ++index) {
+            const auto& instruction = instructions[index];
+            if (instruction.empty()) continue;
+            const auto op = Opcode(instruction);
+            if (op == spv::OpLabel) {
+                if (!blocks.empty()) blocks.back().end = index;
+                positions.emplace(instruction.at(1), blocks.size());
+                blocks.push_back({index, index, {}});
+            } else if (op == spv::OpFunctionEnd && !blocks.empty()) {
+                blocks.back().end = index;
+                orderFunction();
+                blocks.clear();
+            } else if (!blocks.empty()) {
+                appendBranchTargets(instruction, blocks.back().targets);
+            }
+        }
+    }
+
     IdSet referencedIds() const {
         IdSet referenced;
         referenced.Reset(bound);
@@ -1368,6 +1444,7 @@ private:
     std::uint32_t bound = 0;
     std::size_t decidedBranches = 0;
     bool controlFlowSettled = false;
+    bool pruned = false;
     IdTable<ScalarType> types;
     IdTable<std::uint32_t> values;
     IdTable<std::uint32_t> resultTypes;

@@ -664,6 +664,65 @@ void testEarlyReturnNestedSelectionKeepsOuterMerge() {
     check(ShaderRecompiler::SpecializeSpirv(specialized) == specialized, "early-returning nested selection specialization is not stable");
 }
 
+void testLoopExitFollowsTheLoopAfterItsBypassIsPruned() {
+    const auto op = [](std::uint32_t count, spv::Op code) { return (count << 16u) | static_cast<std::uint32_t>(code); };
+    const std::vector<std::uint32_t> words{
+        spv::MagicNumber, 0x00010300u, 0u, 30u, 0u,
+        op(2, spv::OpCapability), spv::CapabilityShader,
+        op(3, spv::OpMemoryModel), spv::AddressingModelLogical, spv::MemoryModelGLSL450,
+        op(6, spv::OpEntryPoint), spv::ExecutionModelGLCompute, 11u, 0x6e69616du, 0u, 9u,
+        op(6, spv::OpExecutionMode), 11u, spv::ExecutionModeLocalSize, 8u, 1u, 1u,
+        op(4, spv::OpDecorate), 9u, spv::DecorationBuiltIn, spv::BuiltInLocalInvocationIndex,
+        op(2, spv::OpTypeVoid), 1u,
+        op(2, spv::OpTypeBool), 2u,
+        op(4, spv::OpTypeInt), 3u, 32u, 0u,
+        op(4, spv::OpTypePointer), 4u, spv::StorageClassInput, 3u,
+        op(4, spv::OpTypePointer), 5u, spv::StorageClassPrivate, 3u,
+        op(3, spv::OpTypeFunction), 6u, 1u,
+        op(4, spv::OpConstant), 3u, 7u, 0u,
+        op(3, spv::OpConstantTrue), 2u, 8u,
+        op(4, spv::OpVariable), 4u, 9u, spv::StorageClassInput,
+        op(4, spv::OpVariable), 5u, 10u, spv::StorageClassPrivate,
+        op(5, spv::OpFunction), 1u, 11u, 0u, 6u,
+        op(2, spv::OpLabel), 12u,
+        op(4, spv::OpLoad), 3u, 13u, 9u,
+        op(3, spv::OpSelectionMerge), 15u, spv::SelectionControlMaskNone,
+        op(4, spv::OpBranchConditional), 8u, 16u, 14u,
+        op(2, spv::OpLabel), 14u,
+        op(2, spv::OpBranch), 15u,
+        op(2, spv::OpLabel), 15u,
+        op(7, spv::OpPhi), 3u, 21u, 7u, 14u, 20u, 19u,
+        op(3, spv::OpStore), 10u, 21u,
+        op(1, spv::OpReturn),
+        op(2, spv::OpLabel), 16u,
+        op(4, spv::OpLoopMerge), 19u, 18u, spv::LoopControlMaskNone,
+        op(2, spv::OpBranch), 17u,
+        op(2, spv::OpLabel), 17u,
+        op(5, spv::OpIAdd), 3u, 20u, 13u, 13u,
+        op(5, spv::OpIEqual), 2u, 22u, 20u, 7u,
+        op(4, spv::OpBranchConditional), 22u, 18u, 19u,
+        op(2, spv::OpLabel), 18u,
+        op(2, spv::OpBranch), 16u,
+        op(2, spv::OpLabel), 19u,
+        op(2, spv::OpBranch), 15u,
+        op(1, spv::OpFunctionEnd),
+    };
+    const auto specialized = ShaderRecompiler::SpecializeSpirv(words);
+    const auto counts = opcodeCounts(specialized);
+    check(!counts.contains(spv::OpPhi) && counts.contains(spv::OpLoopMerge), "the constant selection around the loop was not pruned");
+    std::size_t sum = 0;
+    std::size_t store = 0;
+    std::size_t load = 0;
+    for (std::size_t cursor = 5; cursor < specialized.size() && (specialized[cursor] >> 16u) != 0u; cursor += specialized[cursor] >> 16u) {
+        const auto opcode = specialized[cursor] & 0xffffu;
+        if (opcode == spv::OpLoad) load = cursor;
+        if (opcode == spv::OpIAdd) sum = cursor;
+        if (opcode == spv::OpStore) store = cursor;
+    }
+    check(load != 0u && load < sum && sum < store, "the code after the loop was left before the loop that computes its value");
+    check(ShaderRecompiler::SpecializeSpirv(specialized) == specialized, "ordering the blocks of a pruned loop is not stable");
+}
+
 void testIdsBeyondTheBoundAreRejected() {
     auto words = foldedSwitchModule(13u, {1u, 1u, 1u});
     words[3] = 12u;
@@ -2030,6 +2089,7 @@ int main() {
     testFoldedBitNanTests();
     testFoldingLeavesNoDeadBlocksOrConstants();
     testEarlyReturnNestedSelectionKeepsOuterMerge();
+    testLoopExitFollowsTheLoopAfterItsBypassIsPruned();
     testIdsBeyondTheBoundAreRejected();
     testStructExtractsAreNotShuffled();
     testValueRoundsDoNotRebuildTheControlFlow();
