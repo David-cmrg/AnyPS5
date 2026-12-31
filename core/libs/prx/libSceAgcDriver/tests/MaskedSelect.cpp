@@ -440,6 +440,23 @@ int main() {
         return b.eliminate() != 0u && removed(written);
     });
 
+    passed &= run("a branch on a boolean select under the full wave's exec keeps a defined condition", [] {
+        Builder b;
+        auto& full = b.threadBit(b.constant(0xffffffffu), b.constant(0xffffffffu));
+        auto& first = b.mask(16u);
+        auto& second = b.mask(24u);
+        auto& inner = b.emit(IrOpcode::SelectU1, IrType::Bool, {&full, &first, &second});
+        auto& outer = b.emit(IrOpcode::SelectU1, IrType::Bool, {&full, &inner, &second});
+        (void)b.emit(IrOpcode::Reference, IrType::Void, {&outer});
+        auto& index = b.lane();
+        auto& selector = b.select(full, index, b.constant(0u));
+        b.keep(selector);
+        auto& info = b.program.Metadata().blockInfo.front();
+        info.condition = &outer;
+        info.indirectTarget = &selector;
+        return b.eliminate() != 0u && removed(outer) && removed(inner) && info.condition == &first && info.indirectTarget == &index;
+    });
+
     passed &= run("selects replaced by an immediate are counted for refolding", [] {
         const auto fullWave = [](bool immediate) {
             Builder b;

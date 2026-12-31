@@ -1350,8 +1350,31 @@ private:
     bool solving = false;
 };
 
+using ControlSlots = std::unordered_map<const IrValue*, std::vector<IrValue**>>;
+
+ControlSlots controlSlots(IrProgram& program) {
+    ControlSlots slots;
+    for (auto& info : program.Metadata().blockInfo) {
+        for (IrValue** slot : {&info.condition, &info.indirectTarget}) {
+            if (*slot != nullptr) slots[(*slot)->Resolve()].push_back(slot);
+        }
+    }
+    return slots;
+}
+
+void retargetControls(ControlSlots& slots, const IrValue* from, IrValue* to) {
+    auto moved = slots.extract(from);
+    if (moved.empty()) return;
+    auto& target = slots[to];
+    for (IrValue** slot : moved.mapped()) {
+        *slot = to;
+        target.push_back(slot);
+    }
+}
+
 std::uint32_t removeFullWaveSelects(IrProgram& program, const std::vector<Region>& regions, std::vector<IrValue*>& selects, std::uint32_t& immediate) {
     std::uint32_t removed = 0;
+    ControlSlots controls = controlSlots(program);
     selects.clear();
     for (auto blockIt = program.BlockOrder().rbegin(); blockIt != program.BlockOrder().rend(); ++blockIt) {
         const bool single = regionOf(regions, *blockIt) == Region::Once;
@@ -1366,6 +1389,7 @@ std::uint32_t removeFullWaveSelects(IrProgram& program, const std::vector<Region
                 continue;
             }
             if (inst->Argument(1)->Resolve()->HasImmediate()) ++immediate;
+            retargetControls(controls, inst, inst->Argument(1)->Resolve());
             inst->ReplaceAllUsesWith(inst->Argument(1));
             inst->Invalidate();
             inst->SetParent(nullptr);
