@@ -2559,6 +2559,48 @@ void TuningFieldTests() {
     for (std::uint32_t index = 0; index < 4u; ++index) blendedLogic.context[0x105 + index] = 0u;
     blendedLogic.context[0x31c] |= 0x8000u;
     expectFailure([&] { AgcDriver::Graphics::DecodeState(blendedLogic); }, "logic operation together with blending");
+    blendedLogic.context[0x1e0] |= 0x80000000u;
+    state = AgcDriver::Graphics::DecodeState(blendedLogic);
+    Require(state.colorRop == AgcDriver::Graphics::CopyRop && state.blends.at(0).blendEnable, "DISABLE_ROP3 on the only written target did not leave plain blending");
+    auto singleLogic = queue;
+    singleLogic.context[0x202] = 0x5a0010;
+    const auto formatInfo = [&](std::uint32_t format, std::uint32_t number) { return (queue.context.at(0x31c) & ~0x1f7cu) | (format << 2u) | (number << 8u); };
+    for (const auto& [format, number] : {std::pair{10u, 0u}, std::pair{10u, 1u}, std::pair{16u, 0u}, std::pair{17u, 0u}, std::pair{9u, 0u}}) {
+        singleLogic.context[0x31c] = formatInfo(format, number);
+        singleLogic.context[0x1e0] = 0u;
+        Require(AgcDriver::Graphics::DecodeState(singleLogic).colorRop == 0x5a, "a normalized color target lost its logic operation");
+        singleLogic.context[0x1e0] = 0x80000000u;
+        Require(AgcDriver::Graphics::DecodeState(singleLogic).colorRop == AgcDriver::Graphics::CopyRop, "DISABLE_ROP3 kept the logic operation of a normalized color target");
+    }
+    for (const auto& [format, number] : {std::pair{5u, 7u}, std::pair{6u, 7u}, std::pair{7u, 7u}, std::pair{10u, 6u}}) {
+        singleLogic.context[0x31c] = formatInfo(format, number);
+        singleLogic.context[0x1e0] = 0u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(singleLogic); }, "a color logic operation on a floating-point or sRGB color target");
+        singleLogic.context[0x1e0] = 0x80000000u;
+        Require(AgcDriver::Graphics::DecodeState(singleLogic).colorRop == AgcDriver::Graphics::CopyRop, "DISABLE_ROP3 kept the logic operation of a floating-point or sRGB color target");
+    }
+    auto pairedLogic = queue;
+    for (const auto offset : {0x318u, 0x31bu, 0x31cu, 0x31du}) pairedLogic.context[offset + 0xfu] = pairedLogic.context.at(offset);
+    for (const auto offset : {0x390u, 0x3b0u, 0x3b8u}) pairedLogic.context[offset + 1u] = pairedLogic.context.at(offset);
+    pairedLogic.context[0x8e] = pairedLogic.context[0x8f] = 0xffu;
+    pairedLogic.context[0x1c5] = 0x99u;
+    pairedLogic.context[0x202] = 0x5a0010;
+    const auto pairedRop = [&](std::uint32_t first, std::uint32_t second, std::uint32_t secondInfo) {
+        pairedLogic.context[0x1e0] = first;
+        pairedLogic.context[0x1e1] = second;
+        pairedLogic.context[0x32b] = secondInfo;
+        return AgcDriver::Graphics::DecodeState(pairedLogic).colorRop;
+    };
+    const auto unormInfo = formatInfo(10u, 0u);
+    const auto floatInfo = formatInfo(5u, 7u);
+    Require(pairedRop(0u, 0u, unormInfo) == 0x5a, "two normalized color targets lost their logic operation");
+    Require(pairedRop(0x80000000u, 0x80000000u, unormInfo) == AgcDriver::Graphics::CopyRop, "DISABLE_ROP3 on both color targets kept the logic operation");
+    Require(pairedRop(0u, 0x80000000u, floatInfo) == 0x5a, "a floating-point color target with DISABLE_ROP3 ended the other target's logic operation");
+    expectFailure([&] { pairedRop(0u, 0x80000000u, unormInfo); }, "that DISABLE_ROP3 turns off for one color target alone is not implemented (CB_COLOR1_INFO");
+    expectFailure([&] { pairedRop(0u, 0u, floatInfo); }, "a color logic operation on a floating-point or sRGB color target is not implemented (CB_COLOR1_INFO");
+    expectFailure([&] { pairedRop(0u, 0x80000000u, formatInfo(7u, 7u)); }, "that DISABLE_ROP3 turns off for one color target alone is not implemented (CB_COLOR1_INFO");
+    pairedLogic.context[0x8e] = 0x0fu;
+    Require(pairedRop(0u, 0x80000000u, unormInfo) == 0x5a, "DISABLE_ROP3 of an unwritten color target took part in the draw");
     for (const auto groups : {1u, 2u, 15u}) {
         queue.context[0x2d5] = 0x2000u | (groups << 15u);
         state = AgcDriver::Graphics::DecodeState(queue);
@@ -16710,13 +16752,13 @@ void float11_11_10TargetTests() {
     expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "unsupported blend operation 5");
     changed.context[0x1e0] = 0x60010101u;
     changed.context[0x202] = 0x005a0010u;
-    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "blending into an 11_11_10 float color target under a color logic operation");
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "a color logic operation on a floating-point or sRGB color target");
     changed = queue;
     changed.context[0x8e] = 6;
     const auto partial = AgcDriver::Graphics::DecodeState(changed);
     Require(partial.color.partialWriteMask == 0x001fffffu && partial.color.mergeBlend == 0u, "a green and blue write of an 11_11_10 float target did not merge into the word's low 21 bits");
     changed.context[0x202] = 0x005a0010u;
-    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "a partial write of an 11_11_10 float color target under a color logic operation");
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "a color logic operation on a floating-point or sRGB color target");
     changed.context[0x202] = queue.context.at(0x202);
     changed.context[0x8e] = 7;
     Require(AgcDriver::Graphics::DecodeState(changed).color.packing == ColorExportPacking::Float11_11_10, "an RGB write of an 11_11_10 float target was refused");

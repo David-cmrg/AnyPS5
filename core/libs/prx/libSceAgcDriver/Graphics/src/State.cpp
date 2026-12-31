@@ -1266,6 +1266,27 @@ bool WordPacked(ShaderRecompiler::ColorExportPacking packing) {
     return packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11 || packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11Truncated || packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 || AlphaPacked(packing);
 }
 
+void decodeTargetLogicOps(const Registers& cx, State& state) {
+    if (LogicOpFromRop(state.colorRop) == VK_LOGIC_OP_COPY) return;
+    const auto disabled = [&](const ColorTarget& color) { return (read(cx, 0x1e0 + color.slot) & 0x80000000u) != 0; };
+    if (std::ranges::all_of(state.colors, disabled)) {
+        state.colorRop = CopyRop;
+        return;
+    }
+    for (const auto& color : state.colors) {
+        const auto info = read(cx, 0x31c + color.slot * 0xfu);
+        const auto number = (info >> 8u) & 7u;
+        const bool floating = number == 6u || number == 7u;
+        const char* reason = nullptr;
+        if (floating && !disabled(color)) reason = "on a floating-point or sRGB color target";
+        if (disabled(color) && (!floating || WordPacked(color.packing))) reason = "that DISABLE_ROP3 turns off for one color target alone";
+        if (reason == nullptr) continue;
+        char text[192];
+        std::snprintf(text, sizeof(text), "AGC graphics: a color logic operation %s is not implemented (CB_COLOR%u_INFO 0x%08x)", reason, color.slot, info);
+        throw std::runtime_error(text);
+    }
+}
+
 // CB_COLOR_INFO FORMAT / NUMBER_TYPE / COMP_SWAP to a Vulkan attachment format. AMD formats list
 // components from the least significant bits, as Vulkan's non-packed formats do.
 DecodedColorFormat DecodeColorFormatRaw(std::uint32_t format, std::uint32_t number, std::uint32_t swap) {
@@ -2373,6 +2394,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     result.blends.assign(exportCount, VkPipelineColorBlendAttachmentState{});
     std::array<float, 4> requiredBlendConstants{};
     std::uint32_t requiredBlendMask = 0;
+    decodeTargetLogicOps(cx, result);
     for (auto& color : result.colors) {
         const auto slot = color.slot;
         const auto blend = read(cx, 0x1e0 + slot);
