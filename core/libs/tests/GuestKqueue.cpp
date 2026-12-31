@@ -972,6 +972,92 @@ static void UserEventsKeepTheirPlaceUntilScanned() {
     Require(sceKernelDeleteEqueue(eq) == SceOk);
 }
 
+static void OneshotUserEventsReportNoNotesOrData() {
+    KernelEvent events[2]{};
+    const int kq = kqueue_nid_postfix();
+    Require(kq >= 0);
+    int marker = 0;
+    const auto reportsEmpty = [&events, &marker](std::uint16_t flags) {
+        return events[0].ident == 1 && events[0].filter == EvfiltUser && events[0].flags == flags && events[0].fflags == 0 && events[0].data == 0 && events[0].udata == &marker;
+    };
+    Require(Apply(kq, Change(1, EvfiltUser, EvAdd | EvOneshot, 0x40, 7)) == 0);
+    Require(Apply(kq, Change(1, EvfiltUser, 0, NoteTrigger | NoteFfor | 0x123, 42, &marker)) == 0);
+    Require(Poll(kq, events, 2) == 1 && reportsEmpty(EvOneshot));
+    RequireFailure(Apply(kq, Change(1, EvfiltUser, EvDelete)), GuestEnoent);
+
+    Require(Apply(kq, Change(1, EvfiltUser, EvAdd | EvClear, 0x40, 7)) == 0);
+    Require(Apply(kq, Change(1, EvfiltUser, 0, NoteTrigger | NoteFfor | 0x123, 42, &marker)) == 0);
+    Require(Poll(kq, events, 2) == 1 && events[0].fflags == 0x163 && events[0].data == 42);
+    Require(Apply(kq, Change(1, EvfiltUser, EvForceoneshot, NoteFfcopy | 0x5, 43, &marker)) == 0);
+    Require(Poll(kq, events, 2) == 1 && reportsEmpty(EvOneshot | EvClear));
+    RequireFailure(Apply(kq, Change(1, EvfiltUser, EvDelete)), GuestEnoent);
+    Require(close_nid_postfix(kq) == 0);
+
+    KernelEqueue eq = 0;
+    Require(sceKernelCreateEqueue(&eq, "one-shot user event") == SceOk);
+    const int descriptor = static_cast<int>(static_cast<std::uint32_t>(eq));
+    Require(Apply(descriptor, Change(1, EvfiltUser, EvAdd | EvOneshot, 0x40, 7)) == 0);
+    Require(Apply(descriptor, Change(1, EvfiltUser, 0, NoteTrigger | NoteFfcopy | 0x123, 42, &marker)) == 0);
+    const std::uint32_t none = 0;
+    int count = 0;
+    Require(sceKernelWaitEqueue(eq, events, 2, &count, &none) == SceOk && count == 1 && reportsEmpty(EvOneshot));
+    Require(sceKernelDeleteEqueue(eq) == SceOk);
+}
+
+static void ForcedOneshotReportsUnreadyDescriptors() {
+    const int kq = kqueue_nid_postfix();
+    const int inner = kqueue_nid_postfix();
+    int pipe[2]{};
+    int pair[2]{};
+    Require(kq >= 0 && inner >= 0 && pipe_nid_postfix(pipe) == 0 && socketpair_nid_postfix(Unix, Stream, 0, pair) == 0);
+    KernelEvent events[2]{};
+    for (const int descriptor : {pipe[0], pair[0], inner}) {
+        const auto ident = static_cast<std::uintptr_t>(descriptor);
+        const auto reportedOnce = [&events, ident, kq] {
+            return Poll(kq, events, 2) == 1 && events[0].ident == ident && events[0].filter == EvfiltRead && events[0].flags == EvOneshot && events[0].data == 0;
+        };
+        Require(Apply(kq, Change(ident, EvfiltRead, EvAdd)) == 0);
+        Require(Poll(kq, events, 2) == 0);
+        Require(Apply(kq, Change(ident, EvfiltRead, EvForceoneshot)) == 0);
+        Require(reportedOnce());
+        RequireFailure(Apply(kq, Change(ident, EvfiltRead, EvDelete)), GuestEnoent);
+
+        Require(Apply(kq, Change(ident, EvfiltRead, EvAdd | EvDisable)) == 0);
+        Require(Apply(kq, Change(ident, EvfiltRead, EvForceoneshot)) == 0);
+        Require(Poll(kq, events, 2) == 0);
+        Require(Apply(kq, Change(ident, EvfiltRead, EvEnable)) == 0);
+        Require(reportedOnce());
+        RequireFailure(Apply(kq, Change(ident, EvfiltRead, EvDelete)), GuestEnoent);
+    }
+    Require(close_nid_postfix(pair[0]) == 0 && close_nid_postfix(pair[1]) == 0);
+    Require(close_nid_postfix(pipe[0]) == 0 && close_nid_postfix(pipe[1]) == 0);
+    Require(close_nid_postfix(inner) == 0 && close_nid_postfix(kq) == 0);
+}
+
+static void ForcedOneshotQueuesBeforeItIsDisabled() {
+    const int kq = kqueue_nid_postfix();
+    Require(kq >= 0);
+    constexpr short readable = 0x01 | 0x40;
+    GuestPollDescriptor descriptorPoll{kq, readable, -1};
+    KernelEvent events[3]{};
+    for (const std::uintptr_t ident : {1, 2}) Require(Apply(kq, Change(ident, EvfiltUser, EvAdd)) == 0);
+    Require(Apply(kq, Change(1, EvfiltUser, EvForceoneshot | EvDisable)) == 0);
+    Require(poll_nid_postfix(&descriptorPoll, 1, 0) == 1 && descriptorPoll.revents == readable);
+    Require(Apply(kq, Change(2, EvfiltUser, 0, NoteTrigger)) == 0);
+    Require(Apply(kq, Change(1, EvfiltUser, EvEnable)) == 0);
+    Require(Poll(kq, events, 3) == 2 && events[0].ident == 1 && events[0].flags == EvOneshot && events[1].ident == 2);
+
+    Require(Apply(kq, Change(2, EvfiltUser, EvClear)) == 0);
+    Require(Apply(kq, Change(1, EvfiltUser, EvAdd)) == 0);
+    Require(Apply(kq, Change(1, EvfiltUser, EvForceoneshot | EvDisable)) == 0);
+    Require(Poll(kq, events, 3) == 0);
+    Require(poll_nid_postfix(&descriptorPoll, 1, 0) == 0);
+    Require(Apply(kq, Change(2, EvfiltUser, 0, NoteTrigger)) == 0);
+    Require(Apply(kq, Change(1, EvfiltUser, EvEnable)) == 0);
+    Require(Poll(kq, events, 3) == 2 && events[0].ident == 2 && events[1].ident == 1 && events[1].flags == EvOneshot);
+    Require(close_nid_postfix(kq) == 0);
+}
+
 static void DisabledScanKeepsUserActivation() {
     const int inner = kqueue_nid_postfix();
     const int outer = kqueue_nid_postfix();
@@ -3394,6 +3480,9 @@ int main(int argc, char** argv) {
     UserEvents();
     UserEventsFollowTriggerOrder();
     UserEventsKeepTheirPlaceUntilScanned();
+    OneshotUserEventsReportNoNotesOrData();
+    ForcedOneshotReportsUnreadyDescriptors();
+    ForcedOneshotQueuesBeforeItIsDisabled();
     DisabledScanKeepsUserActivation();
     ReenabledUserEventFollowsQueuedEvents();
     UserEventWakesEveryWaiter();

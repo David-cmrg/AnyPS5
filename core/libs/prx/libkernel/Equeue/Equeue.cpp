@@ -167,7 +167,7 @@ bool KernelEqueuePrivate::PollEvents(std::optional<std::uintptr_t> only) {
     for (auto& ev : m_events) {
         if (ev.enabled && ev.filter.pollFunc != nullptr && (!only || ev.event.ident == *only)) {
             const bool was = ev.triggered;
-            ev.triggered = ev.filter.pollFunc(&ev);
+            ev.triggered = ev.filter.pollFunc(&ev) || ev.forcedOneshot;
             if (!was && ev.triggered) NoteActivated(ev);
             polled = true;
         }
@@ -391,6 +391,15 @@ static void DispatchEvent(KernelEqueueEvent& event) {
     event.event.data = 0;
 }
 
+static KernelEvent ReportedEvent(const KernelEqueueEvent& event) {
+    KernelEvent reported = event.event;
+    if (reported.filter == EVFILT_USER && (reported.flags & EV_ONESHOT) != 0) {
+        reported.fflags = 0;
+        reported.data = 0;
+    }
+    return reported;
+}
+
 int KernelEqueuePrivate::CollectTriggered(KernelEvent* ev, int num) {
     if (m_reportOncePerWait) {
         return CollectOncePerWait(ev, num);
@@ -405,7 +414,7 @@ int KernelEqueuePrivate::CollectTriggered(KernelEvent* ev, int num) {
         }
         bool erase = false;
         while (e.triggered && ret < num) {
-            ev[ret++] = e.event;
+            ev[ret++] = ReportedEvent(e);
             if ((e.event.flags & EV_ONESHOT) != 0) {
                 if (e.filter.deleteEventFunc != nullptr) {
                     auto owner = e.filter.owner;
@@ -455,7 +464,7 @@ int KernelEqueuePrivate::CollectOncePerWait(KernelEvent* ev, int num) {
             ++it;
             continue;
         }
-        ev[ret++] = e.event;
+        ev[ret++] = ReportedEvent(e);
         if ((e.event.flags & EV_ONESHOT) != 0) {
             if (e.filter.deleteEventFunc != nullptr) {
                 auto owner = e.filter.owner;
@@ -717,7 +726,8 @@ int KernelEqueuePrivate::EditEvent(uintptr_t ident, int16_t filter, const std::f
         bool wasEnabled;
         bool wasTriggered;
         ~Activation() {
-            if (!event->enabled) return;
+            const bool forcedBeforeDisable = wasEnabled && event->forcedOneshot;
+            if (!event->enabled && !forcedBeforeDisable) return;
             const bool reactivate = !wasEnabled && std::exchange(event->userActiveWhileDisabled, false);
             if (reactivate || (event->triggered && !(wasEnabled && wasTriggered))) {
                 if (event->event.filter == EVFILT_USER && !event->queued) {
