@@ -131,6 +131,7 @@ constexpr std::size_t EpochRetiredOffset = 0x910000;
 constexpr std::size_t EpochPerUseOffset = 0x940000;
 constexpr std::size_t AliasOffset = 0x980000;
 constexpr std::size_t RewrittenArrayOffset = 0x9c0000;
+constexpr std::size_t ClearedPlanesOffset = 0x100000;
 constexpr float DrawnDepth = 0.25f;
 constexpr float DrawnD16Depth = 0.2f;
 constexpr std::uint32_t DrawnD16Bits = 13107;
@@ -755,6 +756,43 @@ void SampleStoredDepthClear(AgcDriver::VulkanDevice& device, GuestBlock& block, 
     load();
     Expect(output, Bits(DrawnDepth), "depth drawn after its stored HTILE clear was sampled");
     std::printf("HTILE clear stored without a fill: sampled, drawn over and sampled again\n");
+}
+
+void SampleBothPlanesAfterStoredClear(AgcDriver::VulkanDevice& device, GuestBlock& block, std::span<std::uint32_t> output) {
+    using namespace AgcDriver::Graphics;
+    constexpr VkExtent2D extent{128, 128};
+    constexpr std::uint8_t clearStencil = 9u;
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    for (const bool stencilFirst : {false, true}) {
+        const std::string name = stencilFirst ? "stencil sampled first: " : "depth sampled first: ";
+        const std::size_t slot = stencilFirst ? 1u : 0u;
+        auto* depthTexels = block.At(ClearedPlanesOffset + slot * 2u * SliceBytes);
+        auto* stencilTexels = depthTexels + SliceBytes;
+        auto* keys = reinterpret_cast<std::uint32_t*>(block.At(ClearedPlanesOffset + (4u + slot) * SliceBytes));
+        const auto metadata = reinterpret_cast<std::uintptr_t>(keys);
+        std::fill_n(keys, bytes / sizeof(*keys), 0xfffff3ffu);
+        DepthTarget depth{reinterpret_cast<std::uintptr_t>(depthTexels), reinterpret_cast<std::uintptr_t>(stencilTexels), extent, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, clearStencil};
+        depth.depthSwizzle = XorSwizzleMode(TextureTileMode::kZ64KBX);
+        depth.htileAddress = metadata;
+        depth.htileStencil = true;
+        DrawTriangle(device, extent, DrawnDepth, std::nullopt, depth, 5u);
+        FillSlice(depthTexels, SliceBytes, Bits(0.75f), 4u);
+        FillSlice(stencilTexels, SliceBytes, 0x21212121u, 4u);
+        std::fill_n(keys, bytes / sizeof(*keys), 0xfffc00f0u);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        const auto load = [&](bool stencil) {
+            const Shape shape{stencil ? Format8Uint : Format32Float, extent.width, extent.height, Type2D, 0, Swizzle64KbZX};
+            const auto sample = CompileLoad(device, stencil ? stencilTexels : depthTexels, shape, 0, output, false, 0, metadata, true);
+            {
+                std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                DispatchLoad(device, sample, shape, output);
+            }
+            Expect(output, stencil ? clearStencil : Bits(1.0f), name + (stencil ? "stencil" : "depth") + " after a clear was stored in the HTILE over older plane bytes");
+        };
+        load(stencilFirst);
+        load(!stencilFirst);
+    }
+    std::printf("HTILE clear of both planes: each sampled after the other\n");
 }
 
 void SampleDepthBesideHtileReach(AgcDriver::VulkanDevice& device, GuestBlock& block) {
@@ -1749,6 +1787,7 @@ int main(int argc, char** argv) {
         }
         if (std::find(arguments.begin(), arguments.end(), "--stored-htile-clear-only") != arguments.end()) {
             SampleStoredDepthClear(*device, block, output);
+            SampleBothPlanesAfterStoredClear(*device, block, output);
             SampleDepthBesideHtileReach(*device, block);
             return 0;
         }

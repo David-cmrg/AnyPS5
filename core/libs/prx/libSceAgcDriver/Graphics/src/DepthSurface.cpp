@@ -1419,14 +1419,17 @@ public:
         Require(!sampling.unprovenStencil, stencilAliasRefusal);
     }
 
-    void ApplyFastClear() {
+    void ApplyFastClear(VkImageAspectFlags planes = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) {
         if (samplingActive) {
             CheckCurrent();
             Require(pendingClear == 0u, "native multisample depth fast-clear transition is not implemented");
         }
-        const auto aspects = pendingClear & (VK_IMAGE_ASPECT_DEPTH_BIT | (target.stencilAddress != 0 ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u));
-        pendingClear = 0;
-        SettleShaderClear();
+        const auto aspects = pendingClear & planes & (VK_IMAGE_ASPECT_DEPTH_BIT | (target.stencilAddress != 0 ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u));
+        const auto kept = MetadataClears() & ~planes;
+        if ((kept & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) depthFill = clearDepth;
+        if ((kept & VK_IMAGE_ASPECT_STENCIL_BIT) != 0) stencilFill = clearStencil;
+        pendingClear &= ~planes;
+        if ((planes & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) SettleShaderClear();
         if (aspects == 0) return;
         RecordClear(aspects);
     }
@@ -1434,8 +1437,8 @@ public:
     void RecordClear(VkImageAspectFlags aspects) {
         const float depth = depthFill.value_or(clearDepth);
         const std::uint8_t stencil = stencilFill.value_or(clearStencil);
-        depthFill.reset();
-        stencilFill.reset();
+        if ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) depthFill.reset();
+        if ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0) stencilFill.reset();
         RecordClearValue(aspects, depth, stencil);
     }
 
@@ -1992,7 +1995,7 @@ public:
         const auto format = ResolveTextureFormat(resource.format);
         const bool raw16Backing = !stencil && d16 && (format == VK_FORMAT_R16_SNORM || format == VK_FORMAT_R16_SINT || format == VK_FORMAT_R16_SFLOAT);
         auto* overwrite = stencil ? nullptr : PlaneOverwritten(words);
-        ApplyFastClear();
+        ApplyFastClear(stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT);
         auto& plane = stencil ? stencilPlane : depthPlane;
         if (plane.storage == nullptr || plane.storage->Descriptor().format != resource.format || plane.storage->Descriptor().tileMode != resource.tileMode || plane.storage->Descriptor().baseAddress != resource.baseAddress || plane.storage->Descriptor().dimension != resource.dimension) {
             std::erase_if(plane.replaced, [](const auto& old) { return old.expired(); });
@@ -2089,12 +2092,12 @@ public:
     }
 
     void CopyDepthTo(const std::shared_ptr<StorageTexture>& storage) {
-        ApplyFastClear();
+        ApplyFastClear(VK_IMAGE_ASPECT_DEPTH_BIT);
         copyPlane(depthPlane, storage, false, true);
     }
 
     void CopyStencilTo(const std::shared_ptr<StorageTexture>& storage) {
-        ApplyFastClear();
+        ApplyFastClear(VK_IMAGE_ASPECT_STENCIL_BIT);
         copyPlane(stencilPlane, storage, true, true);
     }
 
@@ -2268,7 +2271,7 @@ public:
     }
 
     std::shared_ptr<StorageTexture> StoreDepthPlane(const GuestTextureResource& resource, std::vector<bool>& units) {
-        ApplyFastClear();
+        ApplyFastClear(VK_IMAGE_ASPECT_DEPTH_BIT);
         auto mirror = Mirror(resource);
         auto& counters = depthPlaneStoreCounters();
         ++counters.stores;
@@ -2721,7 +2724,7 @@ public:
     }
 
     std::shared_ptr<StorageTexture> StoreStencilPlane(const GuestTextureResource& resource) {
-        ApplyFastClear();
+        ApplyFastClear(VK_IMAGE_ASPECT_STENCIL_BIT);
         if (stencilMirror.storage == nullptr) stencilMirror.storage = StorageTexture::Create(context, *context.detiler, resource, 0);
         copyPlane(stencilMirror, stencilMirror.storage, true, true, true);
         const auto bytes = static_cast<std::size_t>(StencilMirrorBytes());
@@ -8568,7 +8571,7 @@ std::shared_ptr<Texture> DepthSurfaceTexture(const Context& context, std::span<c
         return nullptr;
     }
     if (!stencil && mirrorable(base)) found->SyncFromMemory(mirrorResource(base));
-    found->ApplyFastClear();
+    found->ApplyFastClear(aspect);
     if (sampled) return found->Sampled(words, resource, components, drawn(found));
     const auto layers = cube ? std::max(resource.depthOrLastArray + 1u, 6u) : layered ? resource.depthOrLastArray + 1u : 1u;
     if (!planes) {
@@ -8596,7 +8599,7 @@ std::shared_ptr<Texture> DepthSurfaceTexture(const Context& context, std::span<c
             if (!readsPlaneLayout(*slice, viewed, layer, aspect)) return nullptr;
             if (stencil && slice != found && slice->StencilMirrorable()) slice->SyncStencilFromMemory(stencilResource(slice->target));
             if (!stencil && slice != found && mirrorable(slice->target)) slice->SyncFromMemory(mirrorResource(slice->target));
-            slice->ApplyFastClear();
+            slice->ApplyFastClear(aspect);
             slices.push_back({slice->image, slice->layer, drawn(slice) ? 0u : slice->written, slice->hostFormat, !stencil && fallbackDepthFormat(base.format, slice->hostFormat)});
         } else {
             slices.push_back({});
@@ -8637,7 +8640,8 @@ bool DepthSurfaceHolds(const Context& context, const GuestTextureResource& resou
     settlePendingHtileClear(context, address);
     std::lock_guard lock(surfacesMutex());
     auto* found = planeSurface(context.device, address);
-    if (found == nullptr || !found->Holds(texture) || (found->target.samples == 1u && found->pendingClear != 0u)) return false;
+    if (found == nullptr || !found->Holds(texture)) return false;
+    if (found->target.samples == 1u && (found->pendingClear & (address == found->target.address ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT)) != 0u) return false;
     if (!depthCopySourceActive) found->CheckCurrent();
     found->CheckResource(resource);
     return true;
@@ -8975,7 +8979,7 @@ std::shared_ptr<StorageTexture> layeredDepthStorage(const Context& context, Dept
     else static_cast<void>(found->second->storage->Refresh());
     auto& entry = found->second;
     const auto slices = layeredSlices(context, *entry);
-    for (const auto& slice : slices) slice.surface->ApplyFastClear();
+    for (const auto& slice : slices) slice.surface->ApplyFastClear(VK_IMAGE_ASPECT_DEPTH_BIT);
     entry->Copy(slices, true);
     return entry->storage;
 }

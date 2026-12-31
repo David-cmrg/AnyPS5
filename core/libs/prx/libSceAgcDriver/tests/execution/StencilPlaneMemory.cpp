@@ -206,6 +206,23 @@ void CheckBindAfterSampledClear(AgcDriver::VulkanDevice& device, const DepthFast
     Require(Holding(planes.stencil, LaterClear) == StencilBytes, "a bind after its HTILE clear was sampled kept the clear value of the bind before");
 }
 
+void CheckDepthClearBesideSampledStencil(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint32_t swizzle) {
+    const SampledClearPlanes planes(swizzle);
+    planes.DrawStencil(device, shaders, planes.surface);
+    planes.StoreClearWords();
+    AgcDriver::Graphics::NoteDepthMetadataFill(planes.surface.htile, planes.htileBytes, 0u);
+    Require(AgcDriver::Graphics::DepthSurfaceTexture(device.graphicsContext(), NoDescriptorWords, StencilTexture(planes.surface, planes.surface.htile), {}) != nullptr, "the stencil beside a cleared depth plane could not be sampled");
+    device.WaitIdle();
+    auto next = planes.surface;
+    next.htile = 0u;
+    Require(Draw(device, shaders, next, {.depthTest = false, .stencilTest = false}, PlaneExtent, Colors) == PlaneTexels, "the bind without HTILE did not cover the plane");
+    static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(planes.surface.depth, DepthBytes));
+    device.WaitIdle();
+    const auto* depth = reinterpret_cast<const float*>(planes.surface.depth);
+    const auto cleared = static_cast<std::size_t>(std::count(depth, depth + PlaneTexels, 1.0f));
+    Require(cleared == PlaneTexels, "a depth clear pending while the stencil was sampled was lost on a bind without HTILE");
+}
+
 void CheckSampledClearBesideDepthOwner(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint32_t swizzle) {
     const SampledClearPlanes planes(swizzle);
     planes.DrawStencil(device, shaders, planes.surface);
@@ -811,6 +828,7 @@ int main(int argc, char** argv) {
         CheckConsumedStencilClear(*device, shaders, swizzle, true, HtileWords::NamedByTexture);
         CheckConsumedStencilClear(*device, shaders, swizzle, true, HtileWords::ReusedMemory);
         CheckBindAfterSampledClear(*device, shaders, swizzle);
+        CheckDepthClearBesideSampledStencil(*device, shaders, swizzle);
         CheckSampledClearBesideDepthOwner(*device, shaders, swizzle);
         CheckHeldTextureAfterClear(*device, shaders, swizzle);
         CheckColorTextureOverFormerDepth(*device, shaders, swizzle);
