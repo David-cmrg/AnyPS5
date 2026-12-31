@@ -35,9 +35,13 @@ struct Case {
     bool rightToLeft;
 };
 
+constexpr UErrorCode U_USING_FALLBACK_WARNING = -128;
+constexpr UErrorCode U_USING_DEFAULT_WARNING = -127;
+
 struct OrientationCase {
     const char* locale;
     ULayoutType expected;
+    UErrorCode expectedStatus;
 };
 
 void Expect(const Case& item) {
@@ -50,9 +54,10 @@ void Expect(const Case& item) {
 void ExpectOrientation(const OrientationCase& item) {
     UErrorCode status = U_ZERO_ERROR;
     const auto result = uloc_getCharacterOrientation(item.locale, &status);
-    if (result == item.expected && status == U_ZERO_ERROR) return;
-    std::fprintf(stderr, "uloc_getCharacterOrientation(\"%s\") returned %d, status %d, expected %d\n",
-                 item.locale ? item.locale : "null", static_cast<int>(result), static_cast<int>(status), static_cast<int>(item.expected));
+    if (result == item.expected && status == item.expectedStatus) return;
+    std::fprintf(stderr, "uloc_getCharacterOrientation(\"%s\") returned %d, status %d, expected %d, status %d\n",
+                 item.locale ? item.locale : "null", static_cast<int>(result), static_cast<int>(status),
+                 static_cast<int>(item.expected), static_cast<int>(item.expectedStatus));
     std::abort();
 }
 
@@ -101,26 +106,35 @@ void LikelySubtags() {
 
 void CharacterOrientation() {
     for (const OrientationCase& item : std::initializer_list<OrientationCase>{
-             {"en", ULOC_LAYOUT_LTR},
-             {"en_US", ULOC_LAYOUT_LTR},
-             {"fr", ULOC_LAYOUT_LTR},
-             {"ja", ULOC_LAYOUT_LTR},
-             {"zh_Hans", ULOC_LAYOUT_LTR},
-             {"hi", ULOC_LAYOUT_LTR},
-             {"sv", ULOC_LAYOUT_LTR},
-             {"und", ULOC_LAYOUT_LTR},
-             {"ar", ULOC_LAYOUT_RTL},
-             {"he", ULOC_LAYOUT_RTL},
-             {"fa", ULOC_LAYOUT_RTL},
-             {"ur", ULOC_LAYOUT_RTL},
-             {"ps_AF", ULOC_LAYOUT_RTL},
-             {"ar_EG", ULOC_LAYOUT_RTL},
-             {"iw", ULOC_LAYOUT_RTL},
-             {"sr_Latn", ULOC_LAYOUT_LTR},
-             {"sr_Arab", ULOC_LAYOUT_RTL},
-             {"az_Arab", ULOC_LAYOUT_RTL},
-             {"", ULOC_LAYOUT_LTR},
-             {nullptr, ULOC_LAYOUT_LTR}}) {
+             {"en", ULOC_LAYOUT_LTR, U_ZERO_ERROR},
+             {"en_US", ULOC_LAYOUT_LTR, U_ZERO_ERROR},
+             {"fr", ULOC_LAYOUT_LTR, U_ZERO_ERROR},
+             {"ja", ULOC_LAYOUT_LTR, U_ZERO_ERROR},
+             {"zh_Hans", ULOC_LAYOUT_LTR, U_ZERO_ERROR},
+             {"hi", ULOC_LAYOUT_LTR, U_ZERO_ERROR},
+             {"sv", ULOC_LAYOUT_LTR, U_ZERO_ERROR},
+             {"und", ULOC_LAYOUT_LTR, U_ZERO_ERROR},
+             {"ar", ULOC_LAYOUT_RTL, U_ZERO_ERROR},
+             {"he", ULOC_LAYOUT_RTL, U_ZERO_ERROR},
+             {"fa", ULOC_LAYOUT_RTL, U_ZERO_ERROR},
+             {"ur", ULOC_LAYOUT_RTL, U_ZERO_ERROR},
+             {"ckb", ULOC_LAYOUT_RTL, U_ZERO_ERROR},
+             {"ps_AF", ULOC_LAYOUT_RTL, U_ZERO_ERROR},
+             {"ar_EG", ULOC_LAYOUT_RTL, U_ZERO_ERROR},
+             {"iw", ULOC_LAYOUT_RTL, U_ZERO_ERROR},
+             {"pa_Arab", ULOC_LAYOUT_RTL, U_ZERO_ERROR},
+             {"uz_Arab", ULOC_LAYOUT_RTL, U_ZERO_ERROR},
+             {"sr_Latn", ULOC_LAYOUT_LTR, U_ZERO_ERROR},
+             {"sr_Arab", ULOC_LAYOUT_LTR, U_USING_DEFAULT_WARNING},
+             {"en_Arab", ULOC_LAYOUT_LTR, U_USING_DEFAULT_WARNING},
+             {"ar_Latn", ULOC_LAYOUT_LTR, U_USING_DEFAULT_WARNING},
+             {"az_Arab", ULOC_LAYOUT_LTR, U_USING_FALLBACK_WARNING},
+             {"dv", ULOC_LAYOUT_LTR, U_USING_DEFAULT_WARNING},
+             {"xx", ULOC_LAYOUT_LTR, U_USING_DEFAULT_WARNING},
+             {"tzm_US", ULOC_LAYOUT_LTR, U_USING_FALLBACK_WARNING},
+             {"ar_BU", ULOC_LAYOUT_RTL, U_USING_FALLBACK_WARNING},
+             {"", ULOC_LAYOUT_LTR, U_ZERO_ERROR},
+             {nullptr, ULOC_LAYOUT_LTR, U_ZERO_ERROR}}) {
         ExpectOrientation(item);
     }
     if (uloc_getCharacterOrientation("en", nullptr) != ULOC_LAYOUT_UNKNOWN) {
@@ -144,7 +158,7 @@ void CharacterOrientation() {
         std::abort();
     }
     status = U_ZERO_ERROR;
-    if (uloc_getCharacterOrientation("abcdefghijkl_Arab", &status) != ULOC_LAYOUT_UNKNOWN) {
+    if (uloc_getCharacterOrientation("abcdefghijkl_Arab", &status) != ULOC_LAYOUT_UNKNOWN || status != U_ILLEGAL_ARGUMENT_ERROR) {
         std::fprintf(stderr, "uloc_getCharacterOrientation with invalid locale did not return ULOC_LAYOUT_UNKNOWN\n");
         std::abort();
     }

@@ -1,4 +1,4 @@
-// Derived from icu4c/source/common/locresdata.cpp@84e1f26ea77152936e70d53178a816dbfbf69989 (ICU 68.2): uloc_getLineOrientation below.
+// Derived from icu4c/source/common/locresdata.cpp@84e1f26ea77152936e70d53178a816dbfbf69989 (ICU 68.2): uloc_getCharacterOrientation and uloc_getLineOrientation below.
 // https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/locresdata.cpp
 //
 // The upstream file's notice, verbatim:
@@ -46,23 +46,6 @@ constexpr std::array<std::pair<std::string_view, std::string_view>, 17> Directio
     {"ita", "it"}, {"jpn", "ja"}, {"kor", "ko"}, {"nld", "nl"}, {"pol", "pl"}, {"por", "pt"},
     {"rus", "ru"}, {"spa", "es"}, {"tha", "th"}, {"tur", "tr"}, {"zho", "zh"}
 }};
-constexpr std::array<std::string_view, 28> RtlLanguages{{
-    "ar", "ara",
-    "fa", "fas", "per",
-    "he", "iw", "heb",
-    "ur", "urd",
-    "ps", "pus",
-    "sd", "snd",
-    "ug", "uig",
-    "ckb",
-    "ks", "kas",
-    "yi", "ji", "yid",
-    "dv", "div",
-    "syr",
-    "nqo",
-    "lrc",
-    "mzn"
-}};
 constexpr std::size_t LanguageLimit = 11;
 constexpr std::size_t ScriptLength = 4;
 
@@ -95,13 +78,6 @@ std::string Lowered(std::string_view value) {
 
 bool SameIgnoringCase(std::string_view left, std::string_view right) {
     return left.size() == right.size() && Lowered(left) == Lowered(right);
-}
-
-bool IsRightToLeftLanguage(std::string_view language) {
-    for (const auto& rtl : RtlLanguages) {
-        if (language == rtl) return true;
-    }
-    return false;
 }
 
 struct Subtags {
@@ -207,6 +183,31 @@ bool CopyInCString(const char* source, std::string& out) {
     }
 }
 
+std::int32_t Orientation(const char* localeId, const char* key, std::int32_t& status) {
+    std::int32_t resolveStatus = status;
+    const std::string requested = localeId ? Icu::ResolveDefaultLocaleId(localeId, &resolveStatus)
+                                           : std::string(Icu::DefaultLocaleName());
+    auto local = static_cast<UErrorCode>(resolveStatus > 0 ? resolveStatus : status);
+    std::int32_t result = ULOC_LAYOUT_UNKNOWN;
+    std::array<char, ULOC_FULLNAME_CAPACITY + 1> canonical{};
+    if (U_SUCCESS(local)) uloc_canonicalize(requested.c_str(), canonical.data(), ULOC_FULLNAME_CAPACITY, &local);
+    if (U_SUCCESS(local)) {
+        std::int32_t length = 0;
+        const UChar* value = uloc_getTableStringWithFallback(nullptr, canonical.data(), "layout", nullptr, key, &length, &local);
+        if (U_SUCCESS(local) && length != 0) {
+            switch (value[0]) {
+            case u'b': result = ULOC_LAYOUT_BTT; break;
+            case u'l': result = ULOC_LAYOUT_LTR; break;
+            case u'r': result = ULOC_LAYOUT_RTL; break;
+            case u't': result = ULOC_LAYOUT_TTB; break;
+            default: local = U_INTERNAL_PROGRAM_ERROR; break;
+            }
+        }
+    }
+    status = static_cast<std::int32_t>(local);
+    return result;
+}
+
 }
 
 #undef uloc_getCharacterOrientation
@@ -238,25 +239,18 @@ std::int8_t APS5_VABI uloc_isRightToLeft_nid_postfix(const char* locale) {
 
 std::int32_t APS5_VABI uloc_getCharacterOrientation(const char* localeId, std::int32_t* status) {
     if (!status) return ULOC_LAYOUT_UNKNOWN;
-    std::int32_t currentStatus = 0;
-    if (!CopyIn(status, currentStatus))
+    std::int32_t incoming = 0;
+    if (!CopyIn(status, incoming))
         throw std::invalid_argument("uloc_getCharacterOrientation: unreadable status");
-    if (currentStatus > 0) return ULOC_LAYOUT_UNKNOWN;
+    if (incoming > 0) return ULOC_LAYOUT_UNKNOWN;
     std::string copiedLocale;
     if (localeId && !CopyInCString(localeId, copiedLocale))
         throw std::invalid_argument("uloc_getCharacterOrientation: unreadable locale");
-    const char* safeLocale = localeId ? copiedLocale.c_str() : Icu::DefaultLocaleName();
-    const Subtags subtags = LanguageAndScript(safeLocale);
-    if (subtags.failed) return ULOC_LAYOUT_UNKNOWN;
-    if (!subtags.script.empty()) {
-        const auto script = static_cast<UScriptCode>(u_getPropertyValueEnum(UCHAR_SCRIPT, subtags.script.c_str()));
-        return uscript_isRightToLeft(script) ? ULOC_LAYOUT_RTL : ULOC_LAYOUT_LTR;
-    }
-    UErrorCode likelyStatus = U_ZERO_ERROR;
-    if (icu::LikelySubtags::getSingleton(likelyStatus)) {
-        return uloc_isRightToLeft(safeLocale) ? ULOC_LAYOUT_RTL : ULOC_LAYOUT_LTR;
-    }
-    return IsRightToLeftLanguage(subtags.language) ? ULOC_LAYOUT_RTL : ULOC_LAYOUT_LTR;
+    std::int32_t outgoing = incoming;
+    const auto result = Orientation(localeId ? copiedLocale.c_str() : nullptr, "characters", outgoing);
+    if (outgoing != incoming && !GuestCopyOut_nid_no_patch(status, &outgoing, sizeof(outgoing)))
+        throw std::invalid_argument("uloc_getCharacterOrientation: unwritable status");
+    return result;
 }
 
 std::int32_t APS5_VABI uloc_getLineOrientation_nid_postfix(const char* localeId, std::int32_t* status) {
@@ -265,28 +259,8 @@ std::int32_t APS5_VABI uloc_getLineOrientation_nid_postfix(const char* localeId,
     if (incoming > 0) return ULOC_LAYOUT_UNKNOWN;
     std::string copiedLocale;
     if (localeId && !CopyInCString(localeId, copiedLocale)) GuestFault_nid_no_patch(__func__);
-    UErrorCode local = static_cast<UErrorCode>(incoming);
-    std::int32_t result = ULOC_LAYOUT_UNKNOWN;
-    std::int32_t resolveStatus = incoming;
-    const std::string requested = localeId ? Icu::ResolveDefaultLocaleId(copiedLocale.c_str(), &resolveStatus)
-                                           : std::string(Icu::DefaultLocaleName());
-    if (resolveStatus > 0) local = static_cast<UErrorCode>(resolveStatus);
-    std::array<char, ULOC_FULLNAME_CAPACITY + 1> canonical{};
-    if (U_SUCCESS(local)) uloc_canonicalize(requested.c_str(), canonical.data(), ULOC_FULLNAME_CAPACITY, &local);
-    if (U_SUCCESS(local)) {
-        std::int32_t length = 0;
-        const UChar* value = uloc_getTableStringWithFallback(nullptr, canonical.data(), "layout", nullptr, "lines", &length, &local);
-        if (U_SUCCESS(local) && length != 0) {
-            switch (value[0]) {
-            case u'b': result = ULOC_LAYOUT_BTT; break;
-            case u'l': result = ULOC_LAYOUT_LTR; break;
-            case u'r': result = ULOC_LAYOUT_RTL; break;
-            case u't': result = ULOC_LAYOUT_TTB; break;
-            default: local = U_INTERNAL_PROGRAM_ERROR; break;
-            }
-        }
-    }
-    const auto outgoing = static_cast<std::int32_t>(local);
+    std::int32_t outgoing = incoming;
+    const auto result = Orientation(localeId ? copiedLocale.c_str() : nullptr, "lines", outgoing);
     if (outgoing != incoming && !GuestCopyOut_nid_no_patch(status, &outgoing, sizeof(outgoing))) GuestFault_nid_no_patch(__func__);
     return result;
 }
