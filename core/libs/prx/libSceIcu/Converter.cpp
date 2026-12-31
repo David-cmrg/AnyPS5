@@ -18,8 +18,6 @@ static_assert(sizeof(UConverter) == 288 && alignof(UConverter) == 8);
 
 namespace {
 
-constexpr std::int32_t MissingResource = 2;
-constexpr std::int32_t FileAccess = 4;
 constexpr std::size_t MaxNameLength = 60;
 constexpr std::size_t StarterCount = 256;
 constexpr std::size_t MaxSmallLength = std::numeric_limits<std::int8_t>::max();
@@ -48,10 +46,6 @@ template <typename T>
 T* Required(T* pointer) {
     if (!pointer) APS5_INVALID_ARG_EX;
     return pointer;
-}
-
-void RequireData(std::int32_t error) {
-    if (error == MissingResource || error == FileAccess) NotImplemented_nid_no_patch("libSceIcu: converter data");
 }
 
 class GuestStatus {
@@ -91,16 +85,6 @@ auto WithStatus(std::int32_t* error, const char* caller, TOperation operation) {
     }
 }
 
-template <typename TOperation>
-auto WithData(std::int32_t* error, const char* caller, TOperation operation) {
-    GuestStatus status(error, caller);
-    const bool ready = status.Ready();
-    const auto result = operation(status.Native());
-    status.Publish();
-    if (ready) RequireData(*status.Native());
-    return result;
-}
-
 void RequireName(const char* name) {
     if (!name) NotImplemented_nid_no_patch("libSceIcu: default converter");
 }
@@ -127,7 +111,7 @@ std::string CopyName(const char* name, const char* caller) {
 }
 
 UConverter* Open(const char* name, std::int32_t* error, const char* caller) {
-    return WithData(error, caller, [&](UErrorCode* status) -> UConverter* {
+    return WithStatus(error, caller, [&](UErrorCode* status) -> UConverter* {
         if (!status || U_FAILURE(*status)) return nullptr;
         RequireName(name);
         return ucnv_open(CopyName(name, caller).c_str(), status);
@@ -194,7 +178,6 @@ Icu::Converter* APS5_VABI ucnv_createConverter_nid_postfix(Icu::Converter* stora
     const auto finalStatus = static_cast<std::int32_t>(status);
     if (finalStatus != initial && !GuestCopyOut_nid_no_patch(error, &finalStatus, sizeof(finalStatus)))
         GuestFault_nid_no_patch(__func__);
-    RequireData(finalStatus);
     return Guest(result.release());
 }
 
@@ -223,7 +206,6 @@ Icu::Converter* APS5_VABI ucnv_openU_nid_postfix(const char16_t* name, std::int3
     if (!plain) NotImplemented_nid_no_patch("libSceIcu: default converter");
     auto* converter = ucnv_open(ascii, status.Native());
     status.Publish();
-    RequireData(*status.Native());
     return Guest(converter);
 }
 
@@ -273,7 +255,7 @@ std::int8_t APS5_VABI ucnv_isAmbiguous_nid_postfix(const Icu::Converter* convert
 }
 
 std::int32_t APS5_VABI ucnv_getCCSID_nid_postfix(const Icu::Converter* converter, std::int32_t* error) {
-    return WithData(Required(error), __func__, [&](UErrorCode* status) {
+    return WithStatus(Required(error), __func__, [&](UErrorCode* status) {
         if (U_SUCCESS(*status)) Required(converter);
         return ucnv_getCCSID(Native(converter), status);
     });
@@ -405,7 +387,7 @@ void APS5_VABI ucnv_convertEx_nid_postfix(Icu::Converter* targetConverter, Icu::
 
 std::int32_t APS5_VABI ucnv_convert_nid_postfix(const char* targetName, const char* sourceName, char* target, std::int32_t capacity,
                                                 const char* source, std::int32_t length, std::int32_t* error) {
-    return WithData(error, __func__, [&](UErrorCode* status) {
+    return WithStatus(error, __func__, [&](UErrorCode* status) {
         std::string targetCopy;
         std::string sourceCopy;
         if (status && U_SUCCESS(*status) && Converts(target, capacity, source, length, "ucnv_convert_nid_postfix")) {
@@ -425,7 +407,7 @@ std::int32_t APS5_VABI ucnv_convert_nid_postfix(const char* targetName, const ch
 
 std::int32_t APS5_VABI ucnv_toAlgorithmic_nid_postfix(std::int32_t type, Icu::Converter* converter, char* target, std::int32_t capacity,
                                                       const char* source, std::int32_t length, std::int32_t* error) {
-    return WithData(error, __func__, [&](UErrorCode* status) {
+    return WithStatus(error, __func__, [&](UErrorCode* status) {
         return ucnv_toAlgorithmic(static_cast<UConverterType>(type), Native(converter), target, capacity, source, length, status);
     });
 }
@@ -433,7 +415,7 @@ std::int32_t APS5_VABI ucnv_toAlgorithmic_nid_postfix(std::int32_t type, Icu::Co
 std::int32_t APS5_VABI ucnv_fromAlgorithmic_nid_postfix(Icu::Converter* converter, std::int32_t type, char* target, std::int32_t capacity,
                                                         const char* source, std::int32_t length, std::int32_t* error) {
     if (type < 0 || type >= UCNV_NUMBER_OF_SUPPORTED_CONVERTER_TYPES) Required(error);
-    return WithData(error, __func__, [&](UErrorCode* status) {
+    return WithStatus(error, __func__, [&](UErrorCode* status) {
         return ucnv_fromAlgorithmic(Native(converter), static_cast<UConverterType>(type), target, capacity, source, length, status);
     });
 }

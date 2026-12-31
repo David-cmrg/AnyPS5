@@ -8,6 +8,7 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 #ifdef __linux__
 namespace {
@@ -27,6 +28,7 @@ namespace {
 
 constexpr std::int32_t Success = 0;
 constexpr std::int32_t IllegalArgument = 1;
+constexpr std::int32_t FileAccess = 4;
 constexpr std::int32_t MemoryAllocationError = 7;
 constexpr std::int32_t IndexOutOfBounds = 8;
 constexpr std::int32_t BufferOverflow = 15;
@@ -371,17 +373,75 @@ void TestOpen() {
     ucnv_reset_nid_postfix(nullptr);
 }
 
+void TestTables() {
+    struct Row {
+        const char* name;
+        const char* canonical;
+        std::int32_t ccsid;
+        std::u16string_view text;
+        std::string_view bytes;
+    };
+    const Row rows[] = {
+        {"windows-1252", "ibm-5348_P100-1997", 5348, u"a\u20ac\u00e9", "a\x80\xe9"},
+        {"cp1252", "ibm-5348_P100-1997", 5348, u"\u2019", "\x92"},
+        {"Shift_JIS", "ibm-943_P15A-2003", 943, u"\u3042\u30a2\uff71", "\x82\xa0\x83\x41\xb1"},
+        {"EUC-JP", "euc-jp-2007", 0, u"\u65e5\u672c", "\xc6\xfc\xcb\xdc"},
+        {"EUC-KR", "ibm-970_P110_P110-2006_U2", 970, u"\uac00", "\xb0\xa1"},
+        {"GBK", "windows-936-2000", 0, u"\u4e2d", "\xd6\xd0"},
+        {"gb18030", "gb18030-2022", 1392, u"\U0001f600", "\x94\x39\xfc\x36"},
+        {"Big5", "windows-950-2000", 0, u"\u4e2d", "\xa4\xa4"},
+        {"KOI8-R", "ibm-878_P100-1996", 878, u"\u0410", "\xe1"},
+        {"ISO-2022-JP", "ISO_2022,locale=ja,version=0", 0, u"\u3042a", "\x1b$B$\"\x1b(Ba"},
+        {"HZ-GB-2312", "HZ", 0, u"\u4e2d", "~{VP"},
+        {"ibm-37", "ibm-37_P100-1995", 37, u"A1", "\xc1\xf1"},
+    };
+    for (const auto& row : rows) {
+        std::int32_t error = Success;
+        const std::string what = row.name;
+        auto* converter = ucnv_open_nid_postfix(row.name, &error);
+        Expect(converter != nullptr && error <= Success, (what + " open").c_str());
+        error = Success;
+        Expect(std::strcmp(ucnv_getName_nid_postfix(converter, &error), row.canonical) == 0, (what + " name").c_str());
+        ExpectInt(ucnv_getCCSID_nid_postfix(converter, &error), row.ccsid, (what + " CCSID").c_str());
+        ExpectInt(error, Success, (what + " queries").c_str());
+        char bytes[32]{};
+        const auto written = ucnv_fromUChars_nid_postfix(converter, bytes, 32, row.text.data(), static_cast<std::int32_t>(row.text.size()), &error);
+        Expect(error == Success && std::string_view(bytes, static_cast<std::size_t>(written)) == row.bytes, (what + " from Unicode").c_str());
+        char16_t text[32]{};
+        const auto length = ucnv_toUChars_nid_postfix(converter, text, 32, row.bytes.data(), static_cast<std::int32_t>(row.bytes.size()), &error);
+        Expect(error == Success && std::u16string_view(text, static_cast<std::size_t>(length)) == row.text, (what + " to Unicode").c_str());
+        ucnv_close_nid_postfix(converter);
+    }
+    std::int32_t error = Success;
+    auto* wide = ucnv_openU_nid_postfix(u"Shift_JIS", &error);
+    Expect(wide != nullptr && error <= Success, "ucnv_openU(Shift_JIS)");
+    ucnv_close_nid_postfix(wide);
+    error = Success;
+    char target[8]{};
+    ExpectInt(ucnv_convert_nid_postfix("UTF-8", "Shift_JIS", target, 8, "\x82\xa0", 2, &error), 3, "ucnv_convert(Shift_JIS)");
+    Expect(error <= Success && std::string_view(target) == "\xe3\x81\x82", "ucnv_convert(Shift_JIS) text");
+}
+
+void TestUnknownNames() {
+    std::int32_t error = Success;
+    Expect(ucnv_open_nid_postfix("nosuch", &error) == nullptr, "ucnv_open(nosuch)");
+    ExpectInt(error, FileAccess, "ucnv_open(nosuch) status");
+    error = Success;
+    Expect(ucnv_openU_nid_postfix(u"nosuch", &error) == nullptr, "ucnv_openU(nosuch)");
+    ExpectInt(error, FileAccess, "ucnv_openU(nosuch) status");
+    error = Success;
+    char target[8]{};
+    ExpectInt(ucnv_convert_nid_postfix("UTF-8", "nosuch", target, 8, "a", 1, &error), 0, "ucnv_convert(nosuch)");
+    ExpectInt(error, FileAccess, "ucnv_convert(nosuch) status");
+}
+
 void TestUnsupported() {
     std::int32_t error = Success;
-    ExpectThrow<std::runtime_error>([&] { ucnv_open_nid_postfix("Shift_JIS", &error); }, "ucnv_open(Shift_JIS)");
-    error = Success;
     ExpectThrow<std::runtime_error>([&] { ucnv_open_nid_postfix(nullptr, &error); }, "ucnv_open(default)");
     error = Success;
     ExpectThrow<std::runtime_error>([&] { ucnv_openU_nid_postfix(nullptr, &error); }, "ucnv_openU(default)");
     error = Success;
     ExpectThrow<std::runtime_error>([&] { ucnv_openU_nid_postfix(u"UTF-\u00e9", &error); }, "ucnv_openU(non-ASCII)");
-    error = Success;
-    ExpectThrow<std::runtime_error>([&] { ucnv_open_nid_postfix("cp1252", &error); }, "ucnv_open(alias of a converter without data)");
     error = Success;
     {
         auto* latin1Alias = ucnv_open_nid_postfix("latin1", &error);
@@ -396,9 +456,6 @@ void TestUnsupported() {
     ExpectInt(error, Success, "ucnv_getCCSID(UTF-7) status");
     ucnv_close_nid_postfix(utf7);
     char target[8] = {};
-    error = Success;
-    ExpectThrow<std::runtime_error>([&] { ucnv_convert_nid_postfix("UTF-8", "Shift_JIS", target, 8, "a", 1, &error); },
-                                    "ucnv_convert(Shift_JIS)");
     error = Success;
     ExpectThrow<std::runtime_error>([&] { ucnv_convert_nid_postfix(nullptr, "UTF-8", target, 8, "a", 1, &error); },
                                     "ucnv_convert(default target)");
@@ -459,8 +516,8 @@ void TestCreate() {
                                     "read-only storage");
     memory.fill(0x55);
     error = Success;
-    ExpectThrow<std::runtime_error>([&] { ucnv_createConverter_nid_postfix(storage, "Shift_JIS", &error); },
-                                    "converter without packaged data");
+    Expect(!ucnv_createConverter_nid_postfix(storage, "nosuch", &error), "unknown converter in caller storage");
+    ExpectInt(error, FileAccess, "unknown converter in caller storage status");
     for (const auto value : memory) ExpectInt(value, 0x55, "failed lookup leaves storage untouched");
     error = Success;
     auto* local = ucnv_createConverter_nid_postfix(storage, "utf8", &error);
@@ -837,6 +894,8 @@ int main() {
     TestCloneCallbacks();
     TestCloneFailure();
     TestOpen();
+    TestTables();
+    TestUnknownNames();
     TestUnsupported();
     TestCreate();
 #ifdef __linux__
