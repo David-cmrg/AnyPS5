@@ -176,27 +176,50 @@ std::uint32_t KeepRasterizedBarycentric(SpirvEmitterState& state, std::uint32_t 
     return kept;
 }
 
-std::uint32_t EmitInterpolateAtOffset(SpirvEmitterState& state, std::uint32_t type, std::uint32_t variable, bool center) {
+enum class InterpolationPosition {
+    Center,
+    Sample,
+    Centroid,
+};
+
+InterpolationPosition BarycentricPosition(StageInputKind kind) {
+    switch (kind) {
+    case StageInputKind::BaryCoordSmoothCenter:
+    case StageInputKind::BaryCoordNoPerspectiveCenter:
+        return InterpolationPosition::Center;
+    case StageInputKind::BaryCoordSmoothCentroid:
+    case StageInputKind::BaryCoordNoPerspectiveCentroid:
+        return InterpolationPosition::Centroid;
+    default:
+        return InterpolationPosition::Sample;
+    }
+}
+
+std::uint32_t EmitInterpolateAt(SpirvEmitterState& state, std::uint32_t type, std::uint32_t variable, InterpolationPosition position) {
     if (std::find(state.supportedCapabilities.begin(), state.supportedCapabilities.end(), static_cast<std::uint32_t>(spv::CapabilityInterpolationFunction)) == state.supportedCapabilities.end()) {
         throw std::runtime_error("barycentrics away from the fragment's default position need the device's sampleRateShading");
     }
     state.module.EmitCapability(spv::CapabilityInterpolationFunction);
-    const auto offset = center ? InterpolationOffset(state, 0u) : EmitSampleOffset(state);
+    if (position == InterpolationPosition::Centroid) {
+        const auto value = state.module.AllocateId();
+        state.module.AddFunction(spv::OpExtInst, type, value, GlslStd450(state), GLSLstd450InterpolateAtCentroid, variable);
+        return value;
+    }
+    const auto offset = position == InterpolationPosition::Center ? InterpolationOffset(state, 0u) : EmitSampleOffset(state);
     const auto value = state.module.AllocateId();
     state.module.AddFunction(spv::OpExtInst, type, value, GlslStd450(state), GLSLstd450InterpolateAtOffset, variable, offset);
     return value;
 }
 
 std::uint32_t EmitOffsetBarycentricU32(SpirvEmitterState& state, StageInputKind kind, std::uint32_t component) {
-    const bool smoothOffset = kind == StageInputKind::BaryCoordSmoothCenter || kind == StageInputKind::BaryCoordSmoothSample;
+    const bool smoothOffset = BarycentricInputOf(kind) == StageInputKind::BaryCoordSmooth;
     const auto variable = smoothOffset && state.barycentricReciprocalWVariable != 0u
         ? state.barycentricReciprocalWVariable
         : InputVariableForKind(state, BarycentricInputOf(kind));
     if (variable == 0u) {
         throw std::runtime_error("an offset barycentric read lacks its barycentric input");
     }
-    const bool center = kind == StageInputKind::BaryCoordSmoothCenter || kind == StageInputKind::BaryCoordNoPerspectiveCenter;
-    const auto weights = EmitInterpolateAtOffset(state, TypeF32Vector(state, 3u), variable, center);
+    const auto weights = EmitInterpolateAt(state, TypeF32Vector(state, 3u), variable, BarycentricPosition(kind));
     auto weight = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeExtract, TypeF32(state), weight, weights, component + 1u);
     if (state.program.Metadata().barycentricBuiltinsReadFragCoord) weight = KeepRasterizedBarycentric(state, weight);
@@ -404,11 +427,14 @@ std::uint32_t EmitAttributeValue(SpirvEmitterState& state, std::uint32_t attr, s
     const auto& metadata = state.program.Metadata();
     const bool interpolated = stage == IrShaderStage::Pixel && attr < 32u && !PixelParameterIsFlat(state, attr);
     const bool center = interpolated && (metadata.pixelCenterInputs >> attr & 1u) != 0u;
+    const bool centroid = interpolated && (metadata.pixelCentroidInputs >> attr & 1u) != 0u;
     const bool sample = interpolated && (metadata.pixelSampleInputs >> attr & 1u) != 0u;
-    const auto vector = center || sample ? EmitInterpolateAtOffset(state, TypeF32Vector(state, 4u), input->variableId, center) : state.module.AllocateId();
+    const auto position = center ? InterpolationPosition::Center : centroid ? InterpolationPosition::Centroid : InterpolationPosition::Sample;
+    const bool positioned = center || centroid || sample;
+    const auto vector = positioned ? EmitInterpolateAt(state, TypeF32Vector(state, 4u), input->variableId, position) : state.module.AllocateId();
     const auto component = state.module.AllocateId();
     const auto bits = state.module.AllocateId();
-    if (!center && !sample) state.module.AddFunction(spv::OpLoad, TypeF32Vector(state, 4u), vector, input->variableId);
+    if (!positioned) state.module.AddFunction(spv::OpLoad, TypeF32Vector(state, 4u), vector, input->variableId);
     state.module.AddFunction(spv::OpCompositeExtract, TypeF32(state), component, vector, chan & 3u);
     state.module.AddFunction(spv::OpBitcast, TypeU32(state), bits, component);
     return bits;

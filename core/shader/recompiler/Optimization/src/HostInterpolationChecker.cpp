@@ -138,14 +138,17 @@ struct InputPositions {
     std::uint32_t standard = 0;
     std::uint32_t center = 0;
     std::uint32_t sample = 0;
+    std::uint32_t centroid = 0;
 
-    [[nodiscard]] std::uint32_t Several() const { return (standard & center) | (standard & sample) | (center & sample); }
+    [[nodiscard]] std::uint32_t Several() const { return (standard & center) | ((standard | center) & sample) | ((standard | center | sample) & centroid); }
+    [[nodiscard]] std::uint32_t Placed() const { return center | sample | centroid; }
 };
 
 void addPosition(const IrValue& inst, InputPositions& positions) {
     const auto kind = barycentricKind(*lookThrough(inst.Argument(2)));
     const bool center = kind == StageInputKind::BaryCoordSmoothCenter || kind == StageInputKind::BaryCoordNoPerspectiveCenter;
-    (center ? positions.center : BarycentricInputOf(kind) != kind ? positions.sample : positions.standard) |= inputBit(inst);
+    const bool centroid = kind == StageInputKind::BaryCoordSmoothCentroid || kind == StageInputKind::BaryCoordNoPerspectiveCentroid;
+    (center ? positions.center : centroid ? positions.centroid : BarycentricInputOf(kind) != kind ? positions.sample : positions.standard) |= inputBit(inst);
 }
 
 bool sharesSlotWithHalfRead(const IrProgram& program, const ShaderPixelInputInfo& pixel, std::uint32_t inputs) {
@@ -167,6 +170,7 @@ bool sharesSlotWithHalfRead(const IrProgram& program, const ShaderPixelInputInfo
 void setPositions(IrProgram& program, const InputPositions& positions) {
     program.Metadata().pixelCenterInputs = positions.center;
     program.Metadata().pixelSampleInputs = positions.sample;
+    program.Metadata().pixelCentroidInputs = positions.centroid;
 }
 
 std::uint32_t withoutSharedSlots(std::uint32_t host, std::uint32_t used, const IrProgram& program, const ShaderPixelInputInfo& pixel) {
@@ -223,7 +227,7 @@ bool HostInterpolationChecker::Lower(IrProgram& program, const ShaderPixelInputI
         }
     }
     if (positions.Several() != 0u) return false;
-    if (sharesSlots(program, pixel, firstVertex) || sharesSlotWithHalfRead(program, pixel, positions.center | positions.sample)) return false;
+    if (sharesSlots(program, pixel, firstVertex) || sharesSlotWithHalfRead(program, pixel, positions.Placed())) return false;
     if (!removeHostInterpolation(program, selects)) return false;
     bool smooth = false;
     bool noPerspective = false;

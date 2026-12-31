@@ -38,6 +38,7 @@ struct IrProgramMetadata {
     std::uint32_t pixelFirstVertexInputs = 0;
     std::uint32_t pixelCenterInputs = 0;
     std::uint32_t pixelSampleInputs = 0;
+    std::uint32_t pixelCentroidInputs = 0;
     bool directedF32Interpolation = false;
     bool pixelIteratesSamples = false;
     bool barycentricEmulation = false;

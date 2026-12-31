@@ -56,15 +56,19 @@ enum class StageInputKind {
     BaryCoordSmoothSample,
     BaryCoordNoPerspectiveSample,
     SampleMask,
+    BaryCoordSmoothCentroid,
+    BaryCoordNoPerspectiveCentroid,
 };
 
 constexpr StageInputKind BarycentricInputOf(StageInputKind kind) {
     switch (kind) {
     case StageInputKind::BaryCoordSmoothCenter:
     case StageInputKind::BaryCoordSmoothSample:
+    case StageInputKind::BaryCoordSmoothCentroid:
         return StageInputKind::BaryCoordSmooth;
     case StageInputKind::BaryCoordNoPerspectiveCenter:
     case StageInputKind::BaryCoordNoPerspectiveSample:
+    case StageInputKind::BaryCoordNoPerspectiveCentroid:
         return StageInputKind::BaryCoordNoPerspective;
     default:
         return kind;

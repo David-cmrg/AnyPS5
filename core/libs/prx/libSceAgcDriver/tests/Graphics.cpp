@@ -5744,8 +5744,7 @@ void multisampleTests() {
         for (const auto centroid : {4u, 64u, 68u}) {
             queue.context[0x1b3] = 2u | centroid;
             queue.context[0x1b4] = 2u | centroid;
-            expectFailure([&] { DecodeState(queue); }, "COVERED_CENTROID_IS_CENTER with active or unspecified centroid inputs");
-            Require(AgcDriver::Graphics::DrawRejection(queue, false).find("COVERED_CENTROID_IS_CENTER with active or unspecified centroid inputs") != std::string::npos, "the precheck accepted active covered-centroid interpolation");
+            Require(DecodeState(queue).samples == (1u << log2) && AgcDriver::Graphics::DrawRejection(queue, false).empty(), "active centroid inputs were refused in covered-centroid mode");
             queue.context[0x1b4] = 2u;
             Require(DecodeState(queue).samples == (1u << log2) && AgcDriver::Graphics::DrawRejection(queue, false).empty(), "an unaddressed centroid input changed covered-centroid mode");
             queue.context[0x1b3] = 2u;
@@ -5754,12 +5753,6 @@ void multisampleTests() {
         }
         queue.context[0x1b3] = 2u;
         queue.context[0x1b4] = 2u;
-        for (const auto offset : {0x1b3u, 0x1b4u}) {
-            queue.context.erase(offset);
-            expectFailure([&] { DecodeState(queue); }, "COVERED_CENTROID_IS_CENTER with active or unspecified centroid inputs");
-            Require(AgcDriver::Graphics::DrawRejection(queue, false).find("COVERED_CENTROID_IS_CENTER with active or unspecified centroid inputs") != std::string::npos, "the precheck accepted unspecified centroid inputs");
-            queue.context[offset] = 2u;
-        }
         const auto withProgram = queue;
         queue.shader[0x008] = 0;
         queue.context[0x8e] = 0;

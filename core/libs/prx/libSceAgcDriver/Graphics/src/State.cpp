@@ -809,14 +809,6 @@ void requireSampleCoverage(const QueueState& queue, const State& result) {
     Require(sampleCoverageSupported(queue, result.samples, result.perSampleShading), "SAMPLE_COVERAGE in a multisampled pixel shader that runs per sample, or reads sample-rate or ancillary inputs, is unsupported (the input holds the whole pixel's coverage, gl_SampleMaskIn only the invocation's samples)");
 }
 
-bool coveredCentroidSupported(const QueueState& queue) {
-    const auto config = find(queue.context, 0x2f8);
-    if (config == queue.context.end() || (config->second & CoveredCentroidIsCenter) == 0 || PixelProgramSkipped(queue)) return true;
-    const auto ena = find(queue.context, 0x1b3);
-    const auto addr = find(queue.context, 0x1b4);
-    return ena != queue.context.end() && addr != queue.context.end() && (ena->second & addr->second & CentroidInputs) == 0;
-}
-
 std::array<std::uint32_t, 4> sampleMaskFields(std::uint32_t top, std::uint32_t bottom) {
     return {top & 0xffffu, top >> 16u, bottom & 0xffffu, bottom >> 16u};
 }
@@ -1531,8 +1523,9 @@ std::array<std::uint8_t, 32> PixelSampleLocations(const State& state, const Shad
     const bool sampleBarycentrics = (pixel.inputAddr & (PixelInputBit(PixelInput::PerspectiveSample) | PixelInputBit(PixelInput::LinearSample))) != 0u;
     const bool samplePosition = !state.perSampleShading && (pixel.posX || pixel.posY) && pixel.positionLocation == ShaderRecompiler::PixelPositionLocation::Sample;
     const bool mergedCentres = !pixel.targetMerges.empty() && pixel.targetMerges.front().samples > 1u && (pixel.inputAddr & (PixelInputBit(PixelInput::PerspectiveCenter) | PixelInputBit(PixelInput::LinearCenter))) != 0u;
-    if (!sampleBarycentrics && !samplePosition && !mergedCentres) return locations;
-    const auto samples = state.perSampleShading ? state.samples : 1u;
+    const bool centroids = pixel.perspectiveCentroid || pixel.linearCentroid;
+    if (!sampleBarycentrics && !samplePosition && !mergedCentres && !centroids) return locations;
+    const auto samples = state.perSampleShading || centroids ? state.samples : 1u;
     for (std::uint32_t pixelIndex = 0; pixelIndex < 4u; ++pixelIndex) {
         for (std::uint32_t sample = 0; sample < samples; ++sample) {
             if (state.customSampleLocations) {
@@ -2037,7 +2030,6 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     result.paClVsOutCntl = read(cx, 0x207);
     if (result.vertexPoints || (result.stages.mesh.has_value() && result.stages.mesh->outputPrimitiveSize == 1u)) decodePointSize(queue, result);
     result.samples = decodeSamples(cx);
-    Require(coveredCentroidSupported(queue), "COVERED_CENTROID_IS_CENTER with active or unspecified centroid inputs is not implemented");
     decodeSampleLocations(cx, result);
     {
         const auto depthControl = read(cx, 0x200);
@@ -3477,7 +3469,6 @@ std::string DrawRejection(const QueueState& queue, bool indexed) {
         }
     }
     if (auto reason = nonzero(cx, 0x2f8, ~(0x7u | 0x1e000u | 0x700000u | CoveredCentroidIsCenter), "coverage conversion or nonstandard multisampling"); !reason.empty()) return reason;
-    if (!coveredCentroidSupported(queue)) return "AGC graphics: COVERED_CENTROID_IS_CENTER with active or unspecified centroid inputs is not implemented";
     const bool multisampled = value(cx, 0x2f8, word) && (word & 7u) != 0;
     if (auto reason = nonzero(cx, 0x292, ScanModeMask & ~1u, "scan conversion mode"); !reason.empty()) return reason;
     if (!multisampled && value(cx, 0x292, word) && (word & 1u) != 0) {

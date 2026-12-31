@@ -208,6 +208,8 @@ void ValidateValueReferences(const IrProgram& program, ShaderStageInputInfo inpu
                         case StageInputKind::BaryCoordNoPerspectiveCenter:
                         case StageInputKind::BaryCoordSmoothSample:
                         case StageInputKind::BaryCoordNoPerspectiveSample:
+                        case StageInputKind::BaryCoordSmoothCentroid:
+                        case StageInputKind::BaryCoordNoPerspectiveCentroid:
                             if (program.Resources().stage != IrShaderStage::Pixel || component >= 2u) {
                                 return Fail("typed offset barycentric input is invalid");
                             }
@@ -436,6 +438,7 @@ void CollectBuiltinInputs(const IrProgram& program, ShaderInfo& info) {
                     break;
                 case StageInputKind::BaryCoordSmoothCenter:
                 case StageInputKind::BaryCoordSmoothSample:
+                case StageInputKind::BaryCoordSmoothCentroid:
                     info.smoothOffsetBarycentrics = true;
                     AddInput(info, StageInputKind::BaryCoordSmooth, 0, 3, "gl_BaryCoordKHR");
                     if (program.Metadata().barycentricBuiltinsReadFragCoord) AddInput(info, StageInputKind::FragCoord, 0, 4, "gl_FragCoord");
@@ -444,6 +447,7 @@ void CollectBuiltinInputs(const IrProgram& program, ShaderInfo& info) {
                 case StageInputKind::BaryCoordNoPerspective:
                 case StageInputKind::BaryCoordNoPerspectiveCenter:
                 case StageInputKind::BaryCoordNoPerspectiveSample:
+                case StageInputKind::BaryCoordNoPerspectiveCentroid:
                     AddInput(info, StageInputKind::BaryCoordNoPerspective, 0, 3, "gl_BaryCoordNoPerspKHR");
                     if (program.Metadata().barycentricBuiltinsReadFragCoord) AddInput(info, StageInputKind::FragCoord, 0, 4, "gl_FragCoord");
                     if (kind == StageInputKind::BaryCoordNoPerspectiveSample && program.Metadata().pixelIteratesSamples) AddInput(info, StageInputKind::SampleId, 0, 1, "gl_SampleID");

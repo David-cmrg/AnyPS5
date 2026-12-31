@@ -35,6 +35,8 @@ constexpr std::uint32_t Ancillary = PixelInputBit(PixelInput::Ancillary);
 constexpr std::uint32_t PerspectiveSample = PixelInputBit(PixelInput::PerspectiveSample);
 constexpr std::uint32_t PerspectiveCenter = PixelInputBit(PixelInput::PerspectiveCenter);
 constexpr std::uint32_t LinearSample = PixelInputBit(PixelInput::LinearSample);
+constexpr std::uint32_t PerspectiveCentroid = PixelInputBit(PixelInput::PerspectiveCentroid);
+constexpr std::uint32_t LinearCentroid = PixelInputBit(PixelInput::LinearCentroid);
 constexpr std::uint32_t Village = PerspectiveSample | Positions | Ancillary;
 
 struct Record {
@@ -243,7 +245,7 @@ std::string Point(double x, double y) {
 void Check(const Pass& pass, const std::string& what) {
     const bool ancillary = (pass.inputs & Ancillary) != 0u;
     const bool samplePair = (pass.inputs & (PerspectiveSample | LinearSample)) != 0u;
-    const bool perspective = (pass.inputs & (PerspectiveSample | PerspectiveCenter)) != 0u;
+    const bool perspective = (pass.inputs & (PerspectiveSample | PerspectiveCenter | PerspectiveCentroid)) != 0u;
     const auto samples = StandardSamples(pass.samples);
     const auto full = (1u << pass.samples) - 1u;
     const auto location = (pass.barycentricControl & PositionUpperLeft) != 0u ? 3u : (pass.barycentricControl >> 16u) & 3u;
@@ -295,6 +297,41 @@ void Check(const Pass& pass, const std::string& what) {
     }
 }
 
+void CheckCentroid(const Pass& pass, const std::string& what) {
+    const auto samples = StandardSamples(pass.samples);
+    std::uint32_t edges = 0;
+    for (std::uint32_t y = 0; y < Height; ++y) {
+        for (std::uint32_t x = 0; x < Width; ++x) {
+            for (std::uint32_t slot = 0; slot < (pass.iterated ? pass.samples : 1u); ++slot) {
+                bool covered = false;
+                for (std::uint32_t sample = 0; sample < pass.samples; ++sample) {
+                    if (pass.iterated && sample != slot) continue;
+                    const auto weights = Barycentrics(x + 0.5 + samples[sample][0], y + 0.5 + samples[sample][1], false);
+                    covered = covered || 1.0 - weights[0] - weights[1] > 1e-3;
+                }
+                if (!covered) continue;
+                const auto where = what + ": pixel (" + std::to_string(x) + ", " + std::to_string(y) + ") slot " + std::to_string(slot);
+                const auto& record = Records[(y * Width + x) * Slots + slot];
+                Require(record.invocations == 1u, where + " ran " + std::to_string(record.invocations) + " time(s), expected 1");
+                std::array<double, 3> weights{1.0 - record.i - record.j, record.i, record.j};
+                if ((pass.inputs & PerspectiveCentroid) != 0u) {
+                    double sum = 0.0;
+                    for (std::size_t i = 0; i < Corners.size(); ++i) sum += weights[i] *= Corners[i].w;
+                    for (auto& weight : weights) weight /= sum;
+                }
+                const double evaluatedX = weights[1] * Width;
+                const double evaluatedY = Height - weights[2] * Height;
+                constexpr double tolerance = 1e-3;
+                Require(weights[0] >= -tolerance / Height, where + " read barycentrics outside the triangle, at " + Point(evaluatedX, evaluatedY));
+                Require(evaluatedX >= x - tolerance && evaluatedX <= x + 1.0 + tolerance && evaluatedY >= y - tolerance && evaluatedY <= y + 1.0 + tolerance, where + " read barycentrics outside the pixel, at " + Point(evaluatedX, evaluatedY));
+                const auto center = Barycentrics(x + 0.5, y + 0.5, false);
+                edges += 1.0 - center[0] - center[1] < -tolerance ? 1u : 0u;
+            }
+        }
+    }
+    Require(edges != 0u, what + ": no covered pixel has its center outside the triangle");
+}
+
 std::uint32_t GeometrySkips = 0;
 
 bool Run(AgcDriver::VulkanDevice& device, const Pass& pass, const std::string& what) {
@@ -308,7 +345,8 @@ bool Run(AgcDriver::VulkanDevice& device, const Pass& pass, const std::string& w
         std::printf("%s: skipped, %s\n", what.c_str(), error.what());
         return false;
     }
-    Check(pass, what);
+    if ((pass.inputs & (PerspectiveCentroid | LinearCentroid)) != 0u && pass.samples > 1u) CheckCentroid(pass, what);
+    else Check(pass, what);
     return true;
 }
 
@@ -317,6 +355,7 @@ struct Module {
     std::vector<spv::Capability> capabilities;
     std::vector<std::array<float, 2>> offsets;
     std::vector<std::vector<std::array<float, 2>>> tables;
+    std::uint32_t centroids = 0;
     bool variableOffset = false;
     bool perVertex = false;
     bool defaultPosition = false;
@@ -393,6 +432,7 @@ Module PixelModule(const Pass& pass, bool interpolationFunctions, std::span<cons
             if (found == vectors.end()) module.variableOffset = true;
             else module.offsets.push_back(found->second);
         }
+        if (op == spv::OpExtInst && words[at + 4] == GLSLstd450InterpolateAtCentroid) ++module.centroids;
         if (op != spv::OpLoad && op != spv::OpAccessChain && op != spv::OpExtInst) continue;
         const auto pointer = op == spv::OpExtInst ? words[at + 5] : words[at + 3];
         if (op != spv::OpExtInst && varyings.contains(pointer) && !uninterpolated.contains(pointer)) module.defaultPosition = true;
@@ -464,6 +504,22 @@ void ExpectModules() {
     single.samples = 1;
     const auto module = PixelModule(single, true);
     Require(module.offsets.empty() && !Has(module, spv::BuiltInSampleId), "1x: a single-sample pixel shader changed");
+    for (const auto& [pair, builtin] : {std::pair{PerspectiveCentroid, spv::BuiltInBaryCoordKHR}, std::pair{LinearCentroid, spv::BuiltInBaryCoordNoPerspKHR}}) {
+        for (const std::uint32_t samples : {1u, 2u, 4u, 8u}) {
+            for (const bool iterated : {false, true}) {
+                Pass pass;
+                pass.samples = samples;
+                pass.iterated = iterated;
+                pass.inputs = pair | Positions;
+                const auto name = std::to_string(samples) + "x" + (iterated ? " iterated" : "") + ": the centroid pair ";
+                const auto centroid = PixelModule(pass, true);
+                Require(Has(centroid, builtin) && centroid.offsets.empty() && !centroid.variableOffset, name + "lost its barycentrics or got an offset");
+                Require((centroid.centroids != 0u) == (samples != 1u) && centroid.defaultPosition == (samples == 1u) && Has(centroid, spv::CapabilityInterpolationFunction) == (samples != 1u), name + "is not interpolated at the centroid of a multisampled draw alone");
+                const auto fallback = PixelModule(pass, false);
+                Require(Has(fallback, builtin) && fallback.centroids == 0u && fallback.defaultPosition && !Has(fallback, spv::CapabilityInterpolationFunction), name + "changed on a device without sampleRateShading");
+            }
+        }
+    }
 }
 
 void ExpectAttributeModules() {
@@ -491,6 +547,11 @@ void ExpectAttributeModules() {
             const auto module = compile(functions);
             Require(module.offsets.empty() && !module.variableOffset && !Has(module, spv::CapabilityInterpolationFunction), name + "an attribute read through PERSP_CENTER once per pixel changed");
         }
+        for (const auto pair : {PerspectiveCentroid, LinearCentroid}) {
+            pass.inputs = pair | Positions | Ancillary;
+            const auto module = compile(true);
+            Require(module.centroids != 0u && module.offsets.empty() && !module.variableOffset && !module.defaultPosition, name + "an attribute read through a centroid pair is not interpolated at the centroid");
+        }
     }
     Pass both;
     both.attributes = 1u;
@@ -501,6 +562,13 @@ void ExpectAttributeModules() {
     const auto atCenter = [](const auto& offset) { return offset[0] == 0.0f && offset[1] == 0.0f; };
     Require(!fallback.offsets.empty() && std::ranges::all_of(fallback.offsets, atCenter) && fallback.variableOffset && Has(fallback, spv::BuiltInSampleId), "an attribute read at the sample and at the pixel center lost one of the two positions");
     both.iterated = false;
+    both.inputs = PerspectiveCenter | PerspectiveCentroid;
+    const auto edges = PixelModule(both, true, TwoPositionExportCode);
+    Require(edges.perVertex && edges.centroids != 0u && edges.defaultPosition && edges.offsets.empty(), "an attribute read at the pixel center and at the centroid lost one of the two positions");
+    both.inputs = PerspectiveSample | PerspectiveCentroid;
+    const auto placed = PixelModule(both, true, TwoPositionExportCode);
+    Require(placed.perVertex && placed.centroids != 0u && allAt(placed, first[0], first[1]) && !placed.defaultPosition, "an attribute read at sample 0 and at the centroid lost one of the two positions");
+    both.inputs = PerspectiveSample | PerspectiveCenter;
     both.samples = 1;
     Require(!PixelModule(both, true, TwoPositionExportCode).perVertex, "a single-sample attribute read through two pairs is not interpolated by the host");
     Pass shared;
@@ -675,6 +743,13 @@ void ExpectSampleLocations() {
         Require(pixel.sampleLocations[index] == (index % 8u < 4u ? standard[index % 8u] : 0u), "an iterated draw did not carry every sample's location");
     }
     pass.iterated = false;
+    for (const auto pair : {PerspectiveCentroid, LinearCentroid}) {
+        pass.inputs = pair | Positions;
+        state = PassState(pass);
+        pixel = PassPixel(pass, state);
+        const std::array<std::uint8_t, 4> standard{0xaeu, 0xe6u, 0x2au, 0x62u};
+        for (std::uint32_t index = 0; index < pixel.sampleLocations.size(); ++index) Require(pixel.sampleLocations[index] == (index % 8u < 4u ? standard[index % 8u] : 0u), "a draw with a centroid pair did not carry every sample's location");
+    }
     pass.inputs = PerspectiveCenter | Positions | Ancillary;
     state = PassState(pass);
     Require(std::ranges::all_of(PassPixel(pass, state).sampleLocations, [](std::uint8_t location) { return location == 0u; }), "a draw without sample inputs carried sample locations");
@@ -706,6 +781,14 @@ int main() {
             ran += Run(*device, pass, name + "LINEAR_SAMPLE at sample 0") ? 1u : 0u;
             pass.inputs = PerspectiveCenter | Positions | Ancillary;
             ran += Run(*device, pass, name + "PERSP_CENTER once per pixel") ? 1u : 0u;
+            for (const auto& [pair, pairName] : {std::pair{PerspectiveCentroid, "PERSP_CENTROID"}, std::pair{LinearCentroid, "LINEAR_CENTROID"}}) {
+                pass.inputs = pair | Positions | Ancillary;
+                for (const bool iterated : {false, true}) {
+                    pass.iterated = iterated;
+                    ran += Run(*device, pass, name + pairName + (iterated ? " in an iterated shader" : " once per pixel")) ? 1u : 0u;
+                }
+                pass.iterated = false;
+            }
             pass.inputs = Village;
             pass.barycentricControl = PositionUpperLeft;
             ran += Run(*device, pass, name + "positions at the upper-left corner") ? 1u : 0u;
@@ -734,7 +817,7 @@ int main() {
             for (const bool iterated : {false, true}) {
                 const std::string rate = iterated ? " in an iterated shader" : " once per pixel";
                 pass.iterated = iterated;
-                for (const auto& [pair, pairName] : {std::pair{PerspectiveSample, "PERSP_SAMPLE"}, std::pair{LinearSample, "LINEAR_SAMPLE"}, std::pair{PerspectiveCenter, "PERSP_CENTER"}}) {
+                for (const auto& [pair, pairName] : {std::pair{PerspectiveSample, "PERSP_SAMPLE"}, std::pair{LinearSample, "LINEAR_SAMPLE"}, std::pair{PerspectiveCenter, "PERSP_CENTER"}, std::pair{PerspectiveCentroid, "PERSP_CENTROID"}, std::pair{LinearCentroid, "LINEAR_CENTROID"}}) {
                     pass.inputs = pair | Positions | Ancillary;
                     ran += Run(*device, pass, name + pairName + rate) ? 1u : 0u;
                 }
