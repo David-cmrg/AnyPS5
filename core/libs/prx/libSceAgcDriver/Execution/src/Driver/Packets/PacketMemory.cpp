@@ -62,6 +62,14 @@ bool dmaCopiesToMemory(std::span<const std::uint32_t> packet) {
     return Pm4::DmaSource(packet) != Pm4::DmaSourceData && (destination == 0u || destination == 3u) && Pm4::DmaBytes(packet) != 0;
 }
 
+bool semaphoreReadPending(std::span<const std::uint32_t> packet) {
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Flush);
+    std::lock_guard gpuLock(GuestMemory::GpuMutex());
+    const auto* recorder = Graphics::Recorder::Active();
+    if (recorder == nullptr) return false;
+    return Graphics::Recorder::ReadTracking() ? recorder->PendingReadOverlaps(dmaAddress(packet[1], packet[2]), sizeof(std::uint64_t)) : !recorder->Idle();
+}
+
 void noteDmaCopyDestination(std::span<const std::uint32_t> packet) {
     if (dmaCopiesToMemory(packet)) Graphics::NoteCopyDestination(dmaAddress(packet[4], packet[5]), static_cast<std::size_t>(Pm4::DmaBytes(packet)));
 }
@@ -292,7 +300,7 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
 
     static const bool syncFlip = std::getenv("APS5_SYNC_FLIP") != nullptr;
     const bool drains = drainAll ? ((Pm4::AccessesMemory(header) && opcode != 0x16) || opcode == 0x42 || opcode == 0x46 || opcode == 0x58 || header == FlipPacketHeader)
-                                 : (!wroteOnGpu && !orderedAlready && (opcode == 0x49 || (opcode == 0x37 && !Pm4::WriteDataToRegister(packet)) || opcode == 0x40 || opcode == 0x45 || opcode == 0x50 || opcode == 0x83 || sampleDump || (drawPacket && drawDrain) || (header == FlipPacketHeader && syncFlip)));
+                                 : (!wroteOnGpu && !orderedAlready && (opcode == 0x49 || (opcode == 0x37 && !Pm4::WriteDataToRegister(packet)) || opcode == 0x40 || opcode == 0x45 || opcode == 0x50 || opcode == 0x83 || sampleDump || (drawPacket && drawDrain) || (header == FlipPacketHeader && syncFlip))) || (opcode == 0x39 && semaphoreReadPending(packet));
     if (drains) {
 
         static const bool unlockedDrain = std::getenv("APS5_NO_UNLOCKED_DRAIN") == nullptr && !drainAll;
