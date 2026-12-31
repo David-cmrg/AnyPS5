@@ -2502,8 +2502,8 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
             if (slotExport == 5 || slotExport == 6) throw std::runtime_error("AGC graphics: color export format " + std::to_string(slotExport) + " into " + packed() + " target is unsupported");
             if (!alphaPacked && state.srcColorBlendFactor == VK_BLEND_FACTOR_ONE && state.dstColorBlendFactor == VK_BLEND_FACTOR_ZERO && state.colorBlendOp == VK_BLEND_OP_ADD) state.blendEnable = VK_FALSE;
             const bool wide = color.packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 || color.packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11 || color.packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11Truncated;
-            if (wide && state.blendEnable && color.packing != ShaderRecompiler::ColorExportPacking::Unorm10_11_11Truncated) {
-                Require(color.packing != ShaderRecompiler::ColorExportPacking::Unorm10_11_11 || (info & 0x8000u) != 0, "blending unclamped normalized color into a 10_11_11 unorm color target is not implemented");
+            if (wide && state.blendEnable) {
+                Require(color.packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 || (info & 0x8000u) != 0, "blending unclamped normalized color into a 10_11_11 unorm color target is not implemented");
                 color.mergeBlend = PackedBlendControl(color.packing, blend);
                 state.blendEnable = VK_FALSE;
             }
@@ -2519,7 +2519,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
                 const auto written = PackedWriteMask(color.packing, mapping, exportedMask & packedMask);
                 if (written == 0u) Require(false, std::string(merged) + packed() + " color target that writes none of its channels is not implemented");
                 if (!nibbles && color.samples != 1u) Require(false, std::string(merged) + "a multisampled " + PackedColorTargetName(color.packing) + " color target are not implemented");
-                if (alphaPacked && LogicOpFromRop(result.colorRop) != VK_LOGIC_OP_COPY) Require(false, "a partial write of " + packed() + " color target under a color logic operation is not implemented");
+                if (LogicOpFromRop(result.colorRop) != VK_LOGIC_OP_COPY) Require(false, (color.mergeBlend != 0u ? "blending into " : "a partial write of ") + packed() + " color target under a color logic operation is not implemented");
                 if (color.samples > 1u) {
                     color.staged = true;
                     color.stagedMask = static_cast<std::uint16_t>(written);

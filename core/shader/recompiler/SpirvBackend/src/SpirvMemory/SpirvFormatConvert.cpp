@@ -15,7 +15,7 @@ namespace ShaderRecompiler
 {
 namespace {
 
-    std::uint32_t UnormToF32Bits(SpirvEmitterState& state, std::uint32_t value, std::uint32_t bits) {
+    std::uint32_t UnormToF32Bits(SpirvEmitterState& state, std::uint32_t value, std::uint32_t bits, bool upward = false) {
         const std::uint32_t maximum = (1u << bits) - 1u;
         const auto zero = EmitCompareU32Constant(state, spv::OpIEqual, value, 0u);
         const auto safe = EmitSelectValueU32(state, zero, ConstantU32(state, 1u), value);
@@ -29,7 +29,7 @@ namespace {
         for (std::uint32_t shift = bits; shift < 32u; shift *= 2u) {
             pattern = EmitOrU32(state, pattern, EmitBinaryU32(state, spv::OpShiftRightLogical, pattern, ConstantU32(state, shift)));
         }
-        const auto round = EmitAndConstant(state, EmitBinaryU32(state, spv::OpShiftRightLogical, pattern, ConstantU32(state, 7u)), 1u);
+        const auto round = upward ? ConstantU32(state, 1u) : EmitAndConstant(state, EmitBinaryU32(state, spv::OpShiftRightLogical, pattern, ConstantU32(state, 7u)), 1u);
         const auto rounded = EmitAddU32(state, EmitBinaryU32(state, spv::OpShiftRightLogical, pattern, ConstantU32(state, 8u)), round);
         const auto exponent = EmitBinaryU32(state, spv::OpShiftLeftLogical, EmitAddU32(state, msb, ConstantU32(state, 126u - bits)), ConstantU32(state, 23u));
         return EmitSelectValueU32(state, zero, ConstantU32(state, 0u), EmitAddU32(state, exponent, rounded));
@@ -383,6 +383,10 @@ std::uint32_t EmitD16FormatComponent(SpirvEmitterState& state, const SpirvBuffer
     default:
         FailEmit("buffer format component type is not supported");
     }
+}
+
+std::uint32_t EmitUpwardUnormComponent(SpirvEmitterState& state, std::uint32_t raw, std::uint32_t bits) {
+    return UnormToF32Bits(state, raw, bits, true);
 }
 
 std::uint32_t EmitTruncatedUnormStoreComponent(SpirvEmitterState& state, std::uint32_t data, std::uint32_t maximum) {

@@ -690,7 +690,7 @@ std::uint32_t PackedBlendTerm(SpirvEmitterState& state, std::uint32_t factor, st
     return Binary(state, spv::OpFMul, TypeF32(state), value, PackedBlendFactor(state, factor, source, destination, sourceAlpha));
 }
 
-std::uint32_t BlendPackedColor(SpirvEmitterState& state, IrBufferFormat format, std::uint32_t color, std::uint32_t stored, std::uint32_t control) {
+std::uint32_t BlendPackedColor(SpirvEmitterState& state, IrBufferFormat format, std::uint32_t color, std::uint32_t stored, std::uint32_t control, bool truncated) {
     const auto info = GetFormatInfo(format);
     const auto sourceFactor = control & 0x1fu;
     const auto combine = (control >> 5u) & 7u;
@@ -717,7 +717,7 @@ std::uint32_t BlendPackedColor(SpirvEmitterState& state, IrBufferFormat format, 
             continue;
         }
         const auto field = EmitBinaryU32(state, spv::OpBitwiseAnd, EmitBinaryU32(state, spv::OpShiftRightLogical, stored, ConstantU32(state, info.componentBitOffset[component])), ConstantU32(state, (1u << info.componentBits[component]) - 1u));
-        const auto destination = Unary(state, spv::OpBitcast, TypeF32(state), NormalizeFormatComponent(state, info, component, field));
+        const auto destination = Unary(state, spv::OpBitcast, TypeF32(state), truncated ? EmitUpwardUnormComponent(state, field, info.componentBits[component]) : NormalizeFormatComponent(state, info, component, field));
         const auto glsl = [&](std::uint32_t op) {
             const auto result = state.module.AllocateId();
             state.module.AddFunction(spv::OpExtInst, TypeF32(state), result, GlslStd450(state), op, source, destination);
@@ -870,7 +870,7 @@ void MergeColorTarget(SpirvEmitterState& state, std::size_t entry, std::uint32_t
     if (!floating && !unorm && !tens && !truncated && merge.packing != ColorExportPacking::Unorm4_4_4_4) FailEmit("a color target merge into an unsupported packing");
     const auto format = floating ? IrBufferFormat::Format10_11_11Float : unorm ? IrBufferFormat::Format11_11_10UNorm : tens ? IrBufferFormat::Format2_10_10_10UNorm : IrBufferFormat::Format4_4_4_4UNorm;
     if (merge.blendControl != 0u) {
-        color = floating || unorm ? BlendPackedColor(state, format, color, stored, merge.blendControl) : Blend4444Color(state, merge, color, stored);
+        color = floating || unorm ? BlendPackedColor(state, format, color, stored, merge.blendControl, truncated) : Blend4444Color(state, merge, color, stored);
     }
     const auto word = PackExport(state, format, color, truncated);
     const auto kept = EmitBinaryU32(state, spv::OpBitwiseAnd, stored, ConstantU32(state, ~merge.mask));

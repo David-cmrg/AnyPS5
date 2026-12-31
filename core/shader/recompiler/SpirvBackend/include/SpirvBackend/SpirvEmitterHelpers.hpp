@@ -161,6 +161,7 @@ std::uint32_t NormalizeFormatComponentWidth(SpirvEmitterState& state, SpirvForma
 std::uint32_t EmitD16FormatComponent(SpirvEmitterState& state, const SpirvBufferFormatInfo& info, std::uint32_t component, std::uint32_t raw);
 std::uint32_t EmitFormatStoreComponent(SpirvEmitterState& state, const SpirvBufferFormatInfo& info, std::uint32_t component, std::uint32_t data, bool unormTiesUp = false);
 std::uint32_t EmitTruncatedUnormStoreComponent(SpirvEmitterState& state, std::uint32_t data, std::uint32_t maximum);
+std::uint32_t EmitUpwardUnormComponent(SpirvEmitterState& state, std::uint32_t raw, std::uint32_t bits);
 std::uint32_t EmitD16StoreComponent(SpirvEmitterState& state, const SpirvBufferFormatInfo& info, std::uint32_t component, std::uint32_t half);
 void EmitMemoryFence(SpirvEmitterState& state, std::uint32_t scope, std::uint32_t memorySemantics);
 void EmitDeviceAtomicMemoryBarrier(SpirvEmitterState& state);

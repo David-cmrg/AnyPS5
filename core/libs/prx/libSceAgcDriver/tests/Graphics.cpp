@@ -15906,12 +15906,29 @@ void unorm10_11_11TargetTests() {
         const auto merges = AgcDriver::Graphics::ExportTargetMerges(accepted);
         Require(accepted.color.mergeBlend == equation && accepted.color.partialWriteMask == 0xffffffffu && !accepted.blends[0].blendEnable && accepted.blends[0].colorWriteMask == 0u && merges.size() == 1u && merges[0].packing == ColorExportPacking::Unorm10_11_11 && merges[0].blendControl == equation && merges[0].mask == 0xffffffffu, "an additive or inverse-source-alpha 10_11_11 unorm blend lost its exact packed merge equation");
     }
+    changed.context[0x202] = 0x005a0010u;
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "blending into a 10_11_11 unorm color target under a color logic operation");
+    changed.context[0x202] = 0x00cc0010u;
+    changed.context[0x31c] |= 0x40000u;
+    const auto truncatingBlend = AgcDriver::Graphics::DecodeState(changed);
+    const auto truncatingMerges = AgcDriver::Graphics::ExportTargetMerges(truncatingBlend);
+    Require(!truncatingBlend.blends[0].blendEnable && truncatingBlend.blends[0].colorWriteMask == 0u && truncatingMerges.size() == 1u && truncatingMerges[0].mask == 0xffffffffu && truncatingMerges[0].packing == ColorExportPacking::Unorm10_11_11Truncated && truncatingMerges[0].blendControl == 0x40000504u, "a source-over blend into a 10_11_11 unorm target with ROUND_MODE set did not reach the pixel shader as a truncating merge");
+    for (const auto roundMode : {0u, 0x40000u}) {
+        auto unclamped = changed;
+        unclamped.context[0x31c] = (unclamped.context[0x31c] & ~0x48000u) | roundMode;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(unclamped); }, "blending unclamped normalized color into a 10_11_11 unorm color target");
+    }
     changed = queue;
     changed.context[0x8e] = 3;
     const auto partial = AgcDriver::Graphics::DecodeState(changed);
     Require(partial.color.partialWriteMask == 0x003fffffu && partial.color.mergeBlend == 0u && partial.blends[0].colorWriteMask == 0u, "a red and green write of a 10_11_11 unorm target did not merge into the word's low 22 bits");
     Require(AgcDriver::Graphics::PackedWriteMask(ColorExportPacking::Unorm10_11_11, 0xe4u, 4u) == 0xffc00000u, "blue of a 10_11_11 unorm target is not the word's top 10 bits");
+    changed.context[0x202] = 0x005a0010u;
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "a partial write of a 10_11_11 unorm color target under a color logic operation");
     changed.context[0x8e] = 7;
+    const auto combined = AgcDriver::Graphics::DecodeState(changed);
+    Require(combined.color.partialWriteMask == 0u && AgcDriver::Graphics::LogicOpFromRop(combined.colorRop) == VK_LOGIC_OP_XOR, "a full 10_11_11 unorm write with the XOR logic operation left the attachment path");
+    changed.context[0x202] = queue.context.at(0x202);
     Require(AgcDriver::Graphics::DecodeState(changed).color.packing == ColorExportPacking::Unorm10_11_11, "an RGB write of a 10_11_11 unorm target was refused");
     for (const auto format : {5u, 6u}) {
         changed = queue;
@@ -16691,10 +16708,16 @@ void float11_11_10TargetTests() {
     expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "dual-source blending into an 11_11_10 float color target");
     changed.context[0x1e0] = 0x400001a1u;
     expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "unsupported blend operation 5");
+    changed.context[0x1e0] = 0x60010101u;
+    changed.context[0x202] = 0x005a0010u;
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "blending into an 11_11_10 float color target under a color logic operation");
     changed = queue;
     changed.context[0x8e] = 6;
     const auto partial = AgcDriver::Graphics::DecodeState(changed);
     Require(partial.color.partialWriteMask == 0x001fffffu && partial.color.mergeBlend == 0u, "a green and blue write of an 11_11_10 float target did not merge into the word's low 21 bits");
+    changed.context[0x202] = 0x005a0010u;
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "a partial write of an 11_11_10 float color target under a color logic operation");
+    changed.context[0x202] = queue.context.at(0x202);
     changed.context[0x8e] = 7;
     Require(AgcDriver::Graphics::DecodeState(changed).color.packing == ColorExportPacking::Float11_11_10, "an RGB write of an 11_11_10 float target was refused");
     for (const auto format : {5u, 6u}) {

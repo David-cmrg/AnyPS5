@@ -48,6 +48,7 @@ constexpr std::uint32_t Height = 128;
 constexpr std::uint32_t ScissorWidth = 128;
 constexpr std::size_t BlockBytes = 65536;
 constexpr std::uint32_t Unorm10_11_11Info = 0x8018u;
+constexpr std::uint32_t RoundByTruncation = 0x40000u;
 constexpr std::uint32_t Unorm10_10_10_2Info = 0x8020u;
 constexpr std::uint32_t TiledAttrib3 = 0x4dc6c000u;
 constexpr std::uint32_t Float32Export = 9;
@@ -71,9 +72,10 @@ float Unit(float value) {
     return value > 0.0f ? (value < 1.0f ? value : 1.0f) : 0.0f;
 }
 
-std::uint32_t Unorm(float value, std::uint32_t bits) {
+std::uint32_t Unorm(float value, std::uint32_t bits, bool truncated) {
     const auto maximum = (1u << bits) - 1u;
-    return static_cast<std::uint32_t>(std::nearbyint(static_cast<double>(Unit(value)) * maximum));
+    const auto scaled = static_cast<double>(Unit(value)) * maximum;
+    return static_cast<std::uint32_t>(truncated ? std::floor(scaled) : std::nearbyint(scaled));
 }
 
 float Factor(std::uint32_t code, float source, float destination, float sourceAlpha) {
@@ -120,18 +122,20 @@ struct Expected {
     std::uint8_t ties;
 };
 
-Expected Blended(std::uint32_t control, std::uint32_t wordMask, std::array<float, 4> rgba, std::uint32_t stored) {
+Expected Blended(std::uint32_t control, std::uint32_t wordMask, std::array<float, 4> rgba, std::uint32_t stored, bool truncated) {
     const auto combine = (control >> 5u) & 7u;
     const bool arithmetic = control != 0u && combine != 2u && combine != 3u;
     std::uint32_t word = 0;
     std::uint8_t ties = 0;
     for (std::uint32_t field = 0; field < 3; ++field) {
         const auto maximum = (1u << FieldBits[field]) - 1u;
-        const auto destination = static_cast<float>(static_cast<double>((stored >> FieldOffset[field]) & maximum) / maximum);
+        const auto exact = static_cast<double>((stored >> FieldOffset[field]) & maximum) / maximum;
+        const auto nearest = static_cast<float>(exact);
+        const auto destination = truncated && nearest < exact ? std::nextafter(nearest, 1.0f) : nearest;
         const auto value = control == 0u ? rgba[field] : BlendChannel(control, Unit(rgba[field]), destination, Unit(rgba[3]));
-        word |= Unorm(value, FieldBits[field]) << FieldOffset[field];
+        word |= Unorm(value, FieldBits[field], truncated) << FieldOffset[field];
         const auto scaled = static_cast<double>(Unit(value)) * maximum;
-        if (arithmetic && ((wordMask >> FieldOffset[field]) & 1u) != 0 && std::fabs(scaled - std::floor(scaled) - 0.5) < 1e-3) ties |= static_cast<std::uint8_t>(1u << field);
+        if (arithmetic && ((wordMask >> FieldOffset[field]) & 1u) != 0 && std::fabs(truncated ? scaled - std::nearbyint(scaled) : scaled - std::floor(scaled) - 0.5) < 1e-3) ties |= static_cast<std::uint8_t>(1u << field);
     }
     return {(stored & ~wordMask) | (word & wordMask), ties};
 }
@@ -255,9 +259,9 @@ AgcDriver::Graphics::ColorTarget DecodeTargetInfo(const Block& block, std::uint3
     return AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
 }
 
-AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block) {
-    auto color = DecodeTargetInfo(block, Unorm10_11_11Info);
-    Require(color.format == VK_FORMAT_R32_UINT && color.componentMapping == 0xe4u && color.packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11 && color.tileMode == ColorTileMode::RenderTarget && color.bytes == block.bytes, "the tiled 10_11_11 unorm target did not decode as a packed R32_UINT target");
+AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, bool truncated = false) {
+    auto color = DecodeTargetInfo(block, Unorm10_11_11Info | (truncated ? RoundByTruncation : 0u));
+    Require(color.format == VK_FORMAT_R32_UINT && color.componentMapping == 0xe4u && color.packing == (truncated ? ShaderRecompiler::ColorExportPacking::Unorm10_11_11Truncated : ShaderRecompiler::ColorExportPacking::Unorm10_11_11) && color.tileMode == ColorTileMode::RenderTarget && color.bytes == block.bytes, "the tiled 10_11_11 unorm target did not decode as a packed R32_UINT target");
     return color;
 }
 
@@ -379,11 +383,11 @@ void ExpectWords(AgcDriver::VulkanDevice& device, const Block& block, const Colo
     }
 }
 
-void ApplyInside(const ColorTargetLayout& layout, std::vector<std::uint32_t>& words, std::vector<std::uint8_t>& ties, std::uint32_t control, std::uint32_t wordMask, std::array<float, 4> rgba) {
+void ApplyInside(const ColorTargetLayout& layout, std::vector<std::uint32_t>& words, std::vector<std::uint8_t>& ties, std::uint32_t control, std::uint32_t wordMask, std::array<float, 4> rgba, bool truncated = false) {
     for (std::uint32_t y = 0; y < Height; ++y) {
         for (std::uint32_t x = 0; x < ScissorWidth; ++x) {
             const auto index = layout.Offset(x, y) / 4u;
-            const auto blended = Blended(control, wordMask, rgba, words[index]);
+            const auto blended = Blended(control, wordMask, rgba, words[index], truncated);
             words[index] = blended.word;
             ties[index] |= blended.ties;
         }
@@ -405,11 +409,12 @@ std::string Describe(const Case& draw) {
 
 void Sequence(AgcDriver::VulkanDevice& device, Block& block, const ColorTargetLayout& layout, const AgcDriver::Graphics::ColorTarget& color, std::span<const Case> draws, std::uint32_t seed, const std::string& what) {
     const auto before = Fill(block, seed);
+    const bool truncated = color.packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11Truncated;
     auto expected = before;
     std::vector<std::uint8_t> ties(expected.size());
     for (const auto& draw : draws) {
         const auto wordMask = Draw(device, color, draw.control, draw.mask, Float32Program(draw.rgba));
-        ApplyInside(layout, expected, ties, draw.control, wordMask == 0u ? 0xffffffffu : wordMask, draw.rgba);
+        ApplyInside(layout, expected, ties, draw.control, wordMask == 0u ? 0xffffffffu : wordMask, draw.rgba, truncated);
     }
     ExpectWords(device, block, layout, expected, ties, before, what);
 }
@@ -435,6 +440,19 @@ void SameDrawOverdraw(AgcDriver::VulkanDevice& device, Block& block, const Color
     char what[192];
     std::snprintf(what, sizeof(what), "one source-over draw of %u full-screen triangles alternating z %.2f and %.2f, z blended into red in primitive order into a 10_11_11 unorm target", Layers, first, last);
     ExpectWords(device, block, layout, expected, ties, before, what);
+}
+
+void KeptByTransparentBlend(AgcDriver::VulkanDevice& device, Block& block, const ColorTargetLayout& layout, const AgcDriver::Graphics::ColorTarget& color) {
+    std::vector<std::uint32_t> before(block.bytes / 4u);
+    for (std::uint32_t y = 0; y < Height; ++y) {
+        for (std::uint32_t x = 0; x < Width; ++x) {
+            const auto value = (y * ScissorWidth + x) & 0x7ffu;
+            before[layout.Offset(x, y) / 4u] = value | ((0x7ffu - value) << 11u) | ((value & 0x3ffu) << 22u);
+        }
+    }
+    std::memcpy(block.data, before.data(), block.bytes);
+    Draw(device, color, 0x65040504u, 0xfu, Float32Program({0.75f, 0.5f, 0.25f, 0.0f}));
+    ExpectWords(device, block, layout, before, std::vector<std::uint8_t>(before.size()), before, "a source-over blend with a source alpha of 0 over every stored value of a truncating tiled 10_11_11 unorm target");
 }
 
 void TwoBitAlphaPartialWrites(AgcDriver::VulkanDevice& device, Block& block, const ColorTargetLayout& layout) {
@@ -511,10 +529,20 @@ int main() {
         }
         const std::array<Case, 4> chain{{cases[0], {0x00000000u, 0xfu, {0.5f, 0.5f, 0.5f, 1.0f}, "a plain write"}, cases[1], cases[3]}};
         Sequence(*device, block, layout, color, chain, 60u, "a source-over blend, a plain write, an additive and a subtracting blend drawn back to back into a tiled 10_11_11 unorm target");
+        const auto truncating = DecodeTarget(block, true);
+        for (std::size_t index = 0; index < cases.size(); ++index) {
+            const std::array<Case, 1> one{cases[index]};
+            Sequence(*device, block, layout, truncating, one, 90u + static_cast<std::uint32_t>(index), Describe(cases[index]) + " into a truncating tiled 10_11_11 unorm target");
+        }
+        for (std::size_t index = 0; index < partials.size(); ++index) {
+            const std::array<Case, 1> one{partials[index]};
+            Sequence(*device, block, layout, truncating, one, 120u + static_cast<std::uint32_t>(index), Describe(partials[index]) + " into a truncating tiled 10_11_11 unorm target");
+        }
+        KeptByTransparentBlend(*device, block, layout, truncating);
         SameDrawOverdraw(*device, block, layout, color, 0.25f, 0.75f, 70u);
         SameDrawOverdraw(*device, block, layout, color, 0.75f, 0.25f, 71u);
         TwoBitAlphaPartialWrites(*device, block, layout);
-        std::printf("10_11_11 unorm blend tests passed: %zu single blends, %zu partial writes, a back-to-back chain and 2 same-draw overdraws of 16 layers into a %ux%u tiled target, the unscissored pixels kept\n", cases.size(), partials.size(), Width, Height);
+        std::printf("10_11_11 unorm blend tests passed: %zu single blends and %zu partial writes rounded and truncated, a back-to-back chain, a truncated blend that keeps every stored value and 2 same-draw overdraws of 16 layers into a %ux%u tiled target, the unscissored pixels kept\n", cases.size(), partials.size(), Width, Height);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -45,7 +45,7 @@ std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t st
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu) | (stride << 16u), count, 0x01016facu};
 }
 
-void Draw(AgcDriver::VulkanDevice& device, std::uint8_t rop) {
+void Draw(AgcDriver::VulkanDevice& device, std::uint8_t rop, ShaderRecompiler::ColorExportPacking packing = ShaderRecompiler::ColorExportPacking::None) {
     for (std::size_t index = 0; index < Pixels.size(); ++index) Before[index] = Pixels[index] = static_cast<std::byte>((index * 37u + 11u) & 0xffu);
     const auto target = device.Target();
 
@@ -69,6 +69,7 @@ void Draw(AgcDriver::VulkanDevice& device, std::uint8_t rop) {
     pixel.posY = true;
     pixel.targetOutputMode[0] = 9;
     pixel.targetExportMapping.fill(0xe4u);
+    pixel.targetExportPacking[0] = packing;
     const std::vector<std::uint32_t> pixelUserData(8, 0u);
     const std::array<ShaderRecompiler::MemoryRegion, 1> pixelMemory{{{reinterpret_cast<std::uintptr_t>(PixelCode.data()), std::as_bytes(std::span(PixelCode))}}};
     ShaderRecompiler::RecompileRequest fragment{
@@ -87,6 +88,8 @@ void Draw(AgcDriver::VulkanDevice& device, std::uint8_t rop) {
     AgcDriver::Graphics::State state{};
     state.stages = {AgcDriver::Graphics::ShaderPath::Vertex, 0u, WaveSize, WaveSize, std::nullopt, std::nullopt};
     state.color = {reinterpret_cast<std::uintptr_t>(Pixels.data()), {Width, Height}, VK_FORMAT_R8G8B8A8_UNORM, Pixels.size(), 0xe4u};
+    if (packing != ShaderRecompiler::ColorExportPacking::None) state.color.format = VK_FORMAT_R32_UINT;
+    state.color.packing = packing;
     state.colors = {state.color};
     state.hasColorTarget = true;
     state.renderExtent = {Width, Height};
@@ -148,6 +151,14 @@ int main() {
             std::snprintf(what, sizeof(what), "ROP3 0x%02x into an 8_8_8_8 unorm target", rop);
             Check(rop, what);
         }
+        bool refused = false;
+        try {
+            Draw(*device, 0x5a, ShaderRecompiler::ColorExportPacking::Float11_11_10);
+        } catch (const std::exception& error) {
+            refused = std::string_view(error.what()).find("color logic operations on a color target that is not a normalized or integer format are not implemented") != std::string_view::npos;
+            Require(refused, std::string("unexpected rejection: ") + error.what());
+        }
+        Require(refused, "a color logic operation on the packed words of an 11_11_10 float target was accepted");
         std::puts("color logic operation tests passed");
         return 0;
     } catch (const std::exception& error) {
