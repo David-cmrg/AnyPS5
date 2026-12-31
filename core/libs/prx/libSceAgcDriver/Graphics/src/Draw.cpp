@@ -6420,7 +6420,9 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     std::optional<CommandState> batchRecording;
     if (!recorded) batchRecording.emplace().Begin(commands, false);
     auto& recording = recorded ? recorder->GraphicsState() : *batchRecording;
+    std::optional<Recorder::DetachedSamples> detachedSamples;
     if (recorded) recorder->PrepareSampleSlot();
+    else if (recorder != nullptr) detachedSamples.emplace(*recorder, commands);
     APS5_LOG_CHARS_OUT_DEBUG("CommandBatch created");
     // The draw's [gputime] class range: from its first barrier to the download barrier.
     const auto drawTiming = recorded ? recorder->BeginGpuTiming(CommandClass::Draw) : Recorder::NoTiming;
@@ -6547,8 +6549,8 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     }
     if (pipeline->SplitsSecondChannel()) {
         pipeline->ContinueSecondChannel(recording, state, masked.has_value() ? &*masked : nullptr);
-        const ResumeSamples resume{recorded ? recorder : nullptr};
-        if (recorded) recorder->HoldSampledDraws();
+        const ResumeSamples resume{recorder};
+        if (recorder != nullptr) recorder->HoldSampledDraws();
         recordDrawCommands(context, commands, state, draw, inputs, args != nullptr ? &indirect : nullptr, argumentBuffer, argumentOffset, prepared.trace, subdraw, notes);
     }
     if (notes.guestWork) NoteGuestWorkIn(context, commands);
@@ -6562,6 +6564,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     auto checkRecords = indirectRecordCheck(args != nullptr ? &indirect : nullptr);
     APS5_LOG_CHARS_OUT_DEBUG("Draw recorded");
     if (recorded) recorder->EndPassSamples();
+    else if (detachedSamples) detachedSamples->End();
     EndRenderPass(context, commands);
     if (prepared.anchor && prepared.anchor->collapse) RecordDepthAnchorCollapse(context, recording, *prepared.anchor, reorderKept);
     if (prepared.maskedDepth) RecordMaskedDepthRestore(context, recording, prepared.maskedDepth->target, prepared.maskedDepth->extent, prepared.maskedDepth->quadPixelMask, savedDepth, reorderKept);
@@ -6652,6 +6655,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
         // The recorder sync SubmitAndWait makes is the draw's own wait, not a nested hook wait.
         const auto ownBefore = profile ? Recorder::ThreadWaitedMs() : 0.0;
         batch->SubmitAndWait();
+        if (detachedSamples) detachedSamples->Keep();
         if (!stencilReferences.empty() || stencilAttachment) resources->CheckFaults();
         if (profile) ownWaitedMs += Recorder::ThreadWaitedMs() - ownBefore;
     }

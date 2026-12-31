@@ -510,6 +510,26 @@ public:
     static void RefuseChangedCopiesForTest(bool refuse);
     std::uint64_t SamplesTotal();
     bool DumpSamples(VkDeviceAddress target, std::uint64_t address = 0, std::uint32_t blocks = 0xffffu);
+    class DetachedSamples {
+    public:
+        DetachedSamples(Recorder& recorder, VkCommandBuffer commands);
+        ~DetachedSamples();
+        DetachedSamples(const DetachedSamples&) = delete;
+        DetachedSamples& operator=(const DetachedSamples&) = delete;
+        void End();
+        void Keep();
+
+    private:
+        friend class Recorder;
+        void begin();
+        Recorder& recorder;
+        VkCommandBuffer commands;
+        std::shared_ptr<void> pool;
+        VkQueryPool queries = VK_NULL_HANDLE;
+        std::uint32_t slot = 0;
+        bool active = false;
+        bool ended = false;
+    };
     void NoteSampledDraw(VkCommandBuffer commands, bool counted = true);
     void NoteShaderCountedDraw(VkCommandBuffer commands, std::uint64_t program = 0);
     bool CountsShaderSamples() const;
@@ -1146,6 +1166,7 @@ private:
     void foldSamples(Batch& batch, VkDeviceAddress target, std::uint32_t blocks = 0xffffu);
     bool segmentMode() const;
     bool segmentSlotReady(const Batch& batch) const;
+    std::pair<std::shared_ptr<void>, VkQueryPool> newSegmentPool();
     void takeSegmentPool(Batch& batch);
     void beginSegment(Batch& batch);
     void endSegment(Batch& batch);
@@ -1420,6 +1441,10 @@ private:
     mutable bool publishedWriteRangesValid = false;
     void setWriteOnlyHazards(bool present);
     bool hasWriteOnlyHazards = false;
+    DetachedSamples* detachedSamples = nullptr;
+    std::shared_ptr<void> detachedPool;
+    VkQueryPool detachedQueries = VK_NULL_HANDLE;
+    std::uint32_t detachedNext = 0;
 };
 
 inline void EmitNvCheckpointToken(VkCommandBuffer commands, AgcDriver::FaultToken token, PFN_vkCmdSetCheckpointNV setCheckpoint) noexcept {

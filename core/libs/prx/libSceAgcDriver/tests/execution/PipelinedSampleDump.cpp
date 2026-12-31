@@ -51,6 +51,7 @@ struct Header {
 alignas(8) Header VertexHeader{};
 alignas(8) Header PixelHeader{};
 alignas(256) volatile std::uint32_t Done = 0;
+alignas(4096) std::array<std::uint8_t, 65536> SeparateTarget{};
 
 class GuestBlock {
 public:
@@ -104,8 +105,10 @@ constexpr std::uint32_t CountsSamples = 0x11000100u;
 constexpr std::uint32_t WholeTarget = 0x28028u;
 constexpr std::uint32_t AlternateAlphaTarget = 0x2880cu;
 constexpr std::uint32_t SeparateAlphaBlend = 0x61010001u;
+constexpr std::uint32_t TiledTarget = 0x9000000u | (0x1bu << 14u);
+constexpr std::uint32_t LinearTarget = 0x9000000u;
 
-void Draw(std::vector<std::uint32_t>& commands, const void* target, std::uint32_t countControl = CountsSamples, std::uint32_t colorInfo = WholeTarget, std::uint32_t blend = 0) {
+void Draw(std::vector<std::uint32_t>& commands, const void* target, std::uint32_t countControl = CountsSamples, std::uint32_t colorInfo = WholeTarget, std::uint32_t blend = 0, std::uint32_t tiling = TiledTarget) {
     const auto vertex = reinterpret_cast<std::uintptr_t>(VertexCode.data());
     const auto pixel = reinterpret_cast<std::uintptr_t>(PixelCode.data());
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> context{
@@ -118,7 +121,7 @@ void Draw(std::vector<std::uint32_t>& commands, const void* target, std::uint32_
         {0x8e, 0xf}, {0x8f, 0xf}, {0x202, 0xcc0010},
         {0x1c4, 0}, {0x1c5, 9}, {0x1c3, 4}, {0x31c, colorInfo},
         {0x31b, 0}, {0x31d, 0}, {0x3b0, (63u << 14u) | 3u},
-        {0x3b8, 0x9000000u | (0x1bu << 14u)}, {0x1e0, blend},
+        {0x3b8, tiling}, {0x1e0, blend},
         {0xc, 0}, {0xd, 0x40040},
         {0x81, 0x80000000}, {0x82, 0x40040},
         {0x90, 0x80000000}, {0x91, 0x40040},
@@ -253,6 +256,31 @@ void SplitBlendsCountOnce(const GuestBlock& guest) {
     Require(after == whole, "the draw behind the split one counted " + std::to_string(after) + " samples, expected " + std::to_string(whole));
 }
 
+void DrawsInTheirOwnBatchCount(const GuestBlock& guest) {
+    auto* slots = guest.Slots();
+    std::vector<std::uint32_t> commands;
+    Dump(commands, &slots[0]);
+    Draw(commands, guest.Target());
+    Dump(commands, &slots[8]);
+    Draw(commands, SeparateTarget.data(), CountsSamples, WholeTarget, 0u, LinearTarget);
+    Dump(commands, &slots[16]);
+    Draw(commands, SeparateTarget.data(), CountsSamples, WholeTarget, 0u, LinearTarget);
+    Draw(commands, guest.Target());
+    Draw(commands, SeparateTarget.data(), CountsSamples, WholeTarget, 0u, LinearTarget);
+    Dump(commands, &slots[24]);
+    Draw(commands, SeparateTarget.data(), CountsSamples, AlternateAlphaTarget, SeparateAlphaBlend, LinearTarget);
+    Dump(commands, &slots[32]);
+    Submit(commands);
+    const auto whole = Count(slots, 8) - Count(slots, 0);
+    constexpr std::array<std::pair<std::uint64_t, const char*>, 3> intervals{{{1u, "one draw to a linear target"}, {3u, "a tiled draw between two linear ones"}, {1u, "a linear draw recorded once per channel"}}};
+    Require(whole != 0, "a draw to a tiled target counted no samples");
+    for (std::size_t index = 0; index < intervals.size(); ++index) {
+        const auto counted = Count(slots, 8 * (index + 2)) - Count(slots, 8 * (index + 1));
+        const auto expected = intervals[index].first * whole;
+        Require(counted == expected, std::string(intervals[index].second) + " counted " + std::to_string(counted) + " samples, expected " + std::to_string(expected));
+    }
+}
+
 void ControlledDumpsWriteOnlyTheirBlocks(const GuestBlock& guest) {
     constexpr std::uint64_t untouched = (static_cast<std::uint64_t>(FirstFill) << 32u) | FirstFill;
     auto* slots = guest.Slots();
@@ -301,6 +329,7 @@ int main() {
             DumpsCountTheDrawsBeforeThem(guest);
             OnlyDrawsThatEnableTheCounterCount(guest);
             SplitBlendsCountOnce(guest);
+            DrawsInTheirOwnBatchCount(guest);
             ControlledDumpsWriteOnlyTheirBlocks(guest);
         }
         AgcDriverShutdown_nid_postfix();

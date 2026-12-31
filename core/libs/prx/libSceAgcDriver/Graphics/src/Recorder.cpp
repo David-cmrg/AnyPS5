@@ -1748,13 +1748,14 @@ Recorder::~Recorder() {
     if (sampleCounterState > 0) {
         samplesPassed.store(SamplesTotal(), std::memory_order_release);
         if (samplePools != nullptr) std::static_pointer_cast<SamplePoolCache>(samplePools)->close();
-        if (segmentPools != nullptr) std::static_pointer_cast<SamplePoolCache>(segmentPools)->close();
         context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, samplePipeline, nullptr);
         context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(context.device, sampleLayout, nullptr);
         context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, dumpPipeline, nullptr);
         context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(context.device, dumpLayout, nullptr);
         sampleCounter.reset();
     }
+    detachedPool.reset();
+    if (segmentPools != nullptr) std::static_pointer_cast<SamplePoolCache>(segmentPools)->close();
     if (dispatchArgumentPipeline != VK_NULL_HANDLE) context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, dispatchArgumentPipeline, nullptr);
     if (dispatchArgumentLayout != VK_NULL_HANDLE) context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(context.device, dispatchArgumentLayout, nullptr);
     if (storePageGatherPipeline != VK_NULL_HANDLE) context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, storePageGatherPipeline, nullptr);
@@ -3766,6 +3767,11 @@ void Recorder::traceShaderSamples(std::uint64_t dump, VkDeviceAddress target, st
 
 void Recorder::NoteSampledDraw(VkCommandBuffer commands, bool counted) {
     GuestMemory::AssertGpuLockHeld("Recorder::NoteSampledDraw");
+    if (detachedSamples != nullptr && commands == detachedSamples->commands) {
+        if (counted && !sampledDrawsHeld) detachedSamples->begin();
+        else detachedSamples->End();
+        return;
+    }
     if (open == nullptr) return;
     if (segmentMode()) {
         if (!counted) {
@@ -4007,6 +4013,7 @@ bool Recorder::CanHoldSampledDraws(std::uint32_t resumes) const {
 }
 
 void Recorder::HoldSampledDraws() {
+    if (detachedSamples != nullptr) detachedSamples->End();
     if (open != nullptr && open->segmentActive) endSegment(*open);
     sampledDrawsHeld = true;
 }
@@ -4030,7 +4037,7 @@ void Recorder::RecordUncounted(const std::function<void(CommandState&)>& record)
     if (counted) beginSamples(*open);
 }
 
-void Recorder::takeSegmentPool(Batch& batch) {
+std::pair<std::shared_ptr<void>, VkQueryPool> Recorder::newSegmentPool() {
     auto cache = std::static_pointer_cast<SamplePoolCache>(segmentPools);
     if (cache == nullptr) {
         cache = std::make_shared<SamplePoolCache>();
@@ -4038,24 +4045,73 @@ void Recorder::takeSegmentPool(Batch& batch) {
         cache->destroy = context.Function<PFN_vkDestroyQueryPool>("vkDestroyQueryPool");
         segmentPools = cache;
     }
-    if (batch.segmentPool != nullptr) batch.kept.push_back(std::move(batch.segmentPool));
-    batch.segmentPool.reset();
-    batch.segments = cache->take();
-    if (batch.segments == VK_NULL_HANDLE) {
+    auto queries = cache->take();
+    if (queries == VK_NULL_HANDLE) {
         VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         info.queryType = VK_QUERY_TYPE_OCCLUSION;
         info.queryCount = SegmentSlots;
-        Check(context.Function<PFN_vkCreateQueryPool>("vkCreateQueryPool")(context.device, &info, nullptr, &batch.segments), "vkCreateQueryPool occlusion segments");
+        Check(context.Function<PFN_vkCreateQueryPool>("vkCreateQueryPool")(context.device, &info, nullptr, &queries), "vkCreateQueryPool occlusion segments");
     }
     try {
-        batch.segmentPool = std::make_shared<SamplePool>(cache, batch.segments);
+        return {std::make_shared<SamplePool>(cache, queries), queries};
     } catch (...) {
-        cache->put(batch.segments);
-        batch.segments = VK_NULL_HANDLE;
+        cache->put(queries);
         throw;
     }
+}
+
+void Recorder::takeSegmentPool(Batch& batch) {
+    if (batch.segmentPool != nullptr) batch.kept.push_back(std::move(batch.segmentPool));
+    batch.segmentPool.reset();
+    batch.segments = VK_NULL_HANDLE;
+    std::tie(batch.segmentPool, batch.segments) = newSegmentPool();
     batch.segmentNext = 0;
     function(cmdResetQueryPool, "vkCmdResetQueryPool")(batch.commands, batch.segments, 0, SegmentSlots);
+}
+
+Recorder::DetachedSamples::DetachedSamples(Recorder& recorder, VkCommandBuffer commands) : recorder(recorder), commands(commands) {
+    GuestMemory::AssertGpuLockHeld("Recorder::DetachedSamples");
+    if (!recorder.countingSamples) return;
+    if (recorder.detachedPool == nullptr || recorder.detachedNext == SegmentSlots) {
+        recorder.detachedPool.reset();
+        std::tie(recorder.detachedPool, recorder.detachedQueries) = recorder.newSegmentPool();
+        recorder.detachedNext = 0;
+    }
+    pool = recorder.detachedPool;
+    queries = recorder.detachedQueries;
+    slot = recorder.detachedNext++;
+    recorder.function(recorder.cmdResetQueryPool, "vkCmdResetQueryPool")(commands, queries, slot, 1);
+    recorder.detachedSamples = this;
+}
+
+Recorder::DetachedSamples::~DetachedSamples() {
+    if (recorder.detachedSamples == this) recorder.detachedSamples = nullptr;
+}
+
+void Recorder::DetachedSamples::begin() {
+    if (active) return;
+    Require(!ended, "a draw in its own command batch counts samples in two queries");
+    recorder.function(recorder.cmdBeginQuery, "vkCmdBeginQuery")(commands, queries, slot, recorder.context.occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0u);
+    active = true;
+}
+
+void Recorder::DetachedSamples::End() {
+    if (!active) return;
+    recorder.function(recorder.cmdEndQuery, "vkCmdEndQuery")(commands, queries, slot);
+    active = false;
+    ended = true;
+}
+
+void Recorder::DetachedSamples::Keep() {
+    GuestMemory::AssertGpuLockHeld("Recorder::DetachedSamples");
+    if (!ended) return;
+    SampleSegment segment{pool, queries, slot};
+    if (!recorder.segmentMode()) {
+        samplesPassed.fetch_add(recorder.segmentSamples(segment), std::memory_order_acq_rel);
+        return;
+    }
+    if (recorder.open != nullptr) recorder.reserveSampleRestore(*recorder.open);
+    recorder.pendingSamples.push_back(std::move(segment));
 }
 
 void Recorder::beginSegment(Batch& batch) {
