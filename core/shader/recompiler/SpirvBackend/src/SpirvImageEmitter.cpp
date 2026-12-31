@@ -2577,8 +2577,14 @@ std::uint32_t QuantizeStoreTexel(SpirvEmitterState& state, std::uint32_t resourc
     };
     const auto word = [&](std::uint32_t index) { return words.at(index); };
     const auto enabled = Binary(state, spv::OpINotEqual, TypeBool(state), word(0u), ConstantU32(state, 0u));
-    const auto scale = splat(vec4, Unary(state, spv::OpBitcast, f32, word(1u)));
-    const auto reciprocal = splat(vec4, Unary(state, spv::OpBitcast, f32, word(2u)));
+    const auto narrowAlpha = Binary(state, spv::OpIEqual, TypeBool(state), word(0u), ConstantU32(state, PipelineSpecialization::StoreQuantizeNarrowAlpha));
+    const auto withAlpha = [&](std::uint32_t color, float narrow) {
+        const auto result = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeConstruct, vec4, result, color, color, color, Select(state, f32, narrowAlpha, ConstantF32Value(state, narrow), color));
+        return result;
+    };
+    const auto scale = withAlpha(Unary(state, spv::OpBitcast, f32, word(1u)), 3.0f);
+    const auto reciprocal = withAlpha(Unary(state, spv::OpBitcast, f32, word(2u)), 1.0f / 3.0f);
     const auto snorm = Binary(state, spv::OpINotEqual, TypeBool(state), word(3u), ConstantU32(state, 0u));
     const auto lower = splat(vec4, Select(state, f32, snorm, ConstantF32(state, std::bit_cast<std::uint32_t>(-1.0f)), ConstantF32(state, 0u)));
     const auto zero = splat(vec4, ConstantF32(state, 0u));

@@ -92,14 +92,19 @@ struct Format {
     std::uint32_t components;
     std::uint32_t bits;
     bool snorm;
+    std::uint32_t alphaBits = bits;
 };
 
-constexpr std::array<Format, 5> Formats{{
+constexpr Format Unorm10Alpha2{"10_10_10_2_UNORM", 50u, 4u, 10u, false, 2u};
+
+constexpr std::array<Format, 7> Formats{{
     {"8_UNORM", 1u, 1u, 8u, false},
     {"16_16_UNORM", 23u, 2u, 16u, false},
     {"8_8_8_8_UNORM", 56u, 4u, 8u, false},
     {"8_8_8_8_SNORM", 57u, 4u, 8u, true},
     {"16_16_16_16_UNORM", 65u, 4u, 16u, false},
+    Unorm10Alpha2,
+    {"8_8_8_8_SRGB", 130u, 4u, 8u, false},
 }};
 
 struct Case {
@@ -112,15 +117,21 @@ constexpr Format Unorm8{"8_UNORM", 1u, 1u, 8u, false};
 constexpr Format Unorm16{"16_UNORM", 7u, 1u, 16u, false};
 constexpr Format Snorm8{"8_SNORM", 2u, 1u, 8u, true};
 constexpr Format Snorm16{"16_SNORM", 8u, 1u, 16u, true};
+constexpr Format Srgb8{"8_SRGB", 128u, 1u, 8u, false};
 constexpr Format Float32{"32_FLOAT", 22u, 1u, 32u, false};
 
-constexpr std::array<Case, 9> Cases{{
+constexpr std::array<Case, 14> Cases{{
     {Unorm8, 0x3dcccccdu, 0x1au},
     {Unorm8, 0x3c909091u, 0x05u},
     {Unorm16, 0x3e99999au, 0x4ccdu},
     {Snorm8, 0xbefbf7f0u, 0xc1u},
     {Snorm8, 0x3d112245u, 0x05u},
     {Snorm16, 0x3c004101u, 0x0101u},
+    {Srgb8, 0x3dcccccdu, 0x1au},
+    {Srgb8, 0x7fc00000u, 0x00u},
+    {Unorm10Alpha2, 0x3f184612u, 0xa6198661u},
+    {Unorm10Alpha2, 0x3f555556u, 0xf55d5755u},
+    {Unorm10Alpha2, 0x7fc00000u, 0x00000000u},
     {Float32, 0x3dcccccdu, 0x3dcccccdu},
     {Float32, 0x7fc12345u, 0x7fc12345u},
     {Float32, 0x00012345u, 0x00012345u},
@@ -147,7 +158,7 @@ constexpr std::array<StoreOp, 3> StoreOps{{
 }};
 
 bool Stores(const StoreOp& op, const Format& format) {
-    return op.elements == 1u || (format.bits < 32u && op.elements * format.bits <= 32u);
+    return op.elements == 1u || (format.format != Srgb8.format && format.components == 1u && format.bits < 32u && op.elements * format.bits <= 32u);
 }
 
 bool RoundsToEven(std::span<const std::uint32_t> words) {
@@ -163,8 +174,17 @@ std::string Hex(std::uint32_t value) {
     return text;
 }
 
-float Scale(const Format& format) {
-    return static_cast<float>((1u << (format.snorm ? format.bits - 1u : format.bits)) - 1u);
+std::uint32_t BitsOf(const Format& format, std::uint32_t component) {
+    return component == 3u ? format.alphaBits : format.bits;
+}
+
+std::uint64_t Field(const Format& format, std::uint32_t component, std::uint64_t texel) {
+    return (texel >> (component * format.bits)) & ((std::uint64_t{1} << BitsOf(format, component)) - 1u);
+}
+
+float Scale(const Format& format, std::uint32_t component) {
+    const auto bits = BitsOf(format, component);
+    return static_cast<float>((1u << (format.snorm ? bits - 1u : bits)) - 1u);
 }
 
 float Value(const Format& format, std::uint32_t tid, std::uint32_t index) {
@@ -174,23 +194,23 @@ float Value(const Format& format, std::uint32_t tid, std::uint32_t index) {
     if (slot == Edges.size()) return std::numeric_limits<float>::quiet_NaN();
     if (slot == Edges.size() + 1u) return std::numeric_limits<float>::infinity();
     if (slot == Edges.size() + 2u) return -std::numeric_limits<float>::infinity();
-    const auto scale = Scale(format);
+    const auto scale = Scale(format, index);
     const auto level = static_cast<float>((slot * 37u) % static_cast<std::uint32_t>(scale));
     auto value = (level + 0.5f) / scale;
     for (std::uint32_t step = 0; step < slot % 5u; ++step) value = std::nextafter(value, slot % 2u == 0u ? 2.0f : -2.0f);
     return format.snorm && slot % 3u == 0u ? -value : value;
 }
 
-std::uint32_t Level(const Format& format, float value) {
+std::uint32_t Level(const Format& format, std::uint32_t component, float value) {
     const auto lower = format.snorm ? -1.0f : 0.0f;
     const auto clamped = std::isnan(value) ? 0.0f : std::clamp(value, lower, 1.0f);
-    const auto product = static_cast<double>(clamped) * static_cast<double>(Scale(format));
+    const auto product = static_cast<double>(clamped) * static_cast<double>(Scale(format, component));
     const auto level = static_cast<std::int32_t>(std::nearbyint(product));
-    return static_cast<std::uint32_t>(level) & ((1u << format.bits) - 1u);
+    return static_cast<std::uint32_t>(level) & ((1u << BitsOf(format, component)) - 1u);
 }
 
 std::uint32_t TexelBytesOf(const Format& format) {
-    return format.components * format.bits / 8u;
+    return ((format.components - 1u) * format.bits + BitsOf(format, format.components - 1u)) / 8u;
 }
 
 std::uint32_t SwizzleOf(const Format& format) {
@@ -218,18 +238,18 @@ std::uint32_t StoredComponent(const Format& format, std::uint32_t tid, std::uint
     if (((dmask >> component) & 1u) == 0u) return 0u;
     std::uint32_t index = 0;
     for (std::uint32_t lower = 0; lower < component; ++lower) index += (dmask >> lower) & 1u;
-    return Level(format, Value(format, tid, index));
+    return Level(format, component, Value(format, tid, index));
 }
 
 std::vector<std::uint8_t> Expected(const Format& format) {
     auto bytes = Initial();
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         for (const auto& write : StoreWrites) {
-            auto* texel = bytes.data() + TexelOffset(format, tid, write.row);
+            std::uint64_t texel = 0;
             for (std::uint32_t component = 0; component < format.components; ++component) {
-                const auto value = StoredComponent(format, tid, write.dmask, component);
-                std::memcpy(texel + component * format.bits / 8u, &value, format.bits / 8u);
+                texel |= static_cast<std::uint64_t>(StoredComponent(format, tid, write.dmask, component)) << (component * format.bits);
             }
+            std::memcpy(bytes.data() + TexelOffset(format, tid, write.row), &texel, TexelBytesOf(format));
         }
     }
     return bytes;
@@ -381,12 +401,16 @@ void DrawCase(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Store
 
 std::string CaseMismatch(const std::uint8_t* texels, const StoreOp& op, const Case& entry, std::uint32_t rows, const std::string& shader) {
     const auto initial = Initial();
-    const auto bytes = entry.format.bits / 8u;
+    const auto bytes = TexelBytesOf(entry.format);
     for (std::uint32_t y = 0; y < Height; ++y) {
         for (std::uint32_t x = 0; x < Width; ++x) {
             const auto offset = TexelOffset(entry.format, x, y);
             std::uint32_t actual = 0;
-            std::uint32_t wanted = entry.expected;
+            std::uint32_t wanted = 0;
+            const auto dmask = rows == StoreWrites.size() && y < rows ? StoreWrites[y].dmask : 0xfu;
+            for (std::uint32_t component = 0; component < entry.format.components; ++component) {
+                if (((dmask >> component) & 1u) != 0u) wanted |= static_cast<std::uint32_t>(Field(entry.format, component, entry.expected)) << (component * entry.format.bits);
+            }
             std::memcpy(&actual, texels + offset, bytes);
             if (y >= rows) std::memcpy(&wanted, initial.data() + offset, bytes);
             if (actual != wanted) return std::string(op.name) + " of " + entry.format.name + " value " + Hex(entry.value) + " (" + shader + "): texel (" + std::to_string(x) + ", " + std::to_string(y) + ") is " + Hex(actual) + ", expected " + Hex(wanted);
@@ -400,11 +424,13 @@ void CheckTexels(const std::uint8_t* texels, const Format& format) {
     for (std::uint32_t y = 0; y < Height; ++y) {
         for (std::uint32_t x = 0; x < Width; ++x) {
             const auto offset = TexelOffset(format, x, y);
+            std::uint64_t stored = 0;
+            std::uint64_t reference = 0;
+            std::memcpy(&stored, texels + offset, TexelBytesOf(format));
+            std::memcpy(&reference, expected.data() + offset, TexelBytesOf(format));
             for (std::uint32_t component = 0; component < format.components; ++component) {
-                std::uint32_t actual = 0;
-                std::uint32_t wanted = 0;
-                std::memcpy(&actual, texels + offset + component * format.bits / 8u, format.bits / 8u);
-                std::memcpy(&wanted, expected.data() + offset + component * format.bits / 8u, format.bits / 8u);
+                const auto actual = static_cast<std::uint32_t>(Field(format, component, stored));
+                const auto wanted = static_cast<std::uint32_t>(Field(format, component, reference));
                 Require(actual == wanted, std::string("image_store of ") + format.name + ": texel (" + std::to_string(x) + ", " + std::to_string(y) + ") component " + std::to_string(component) + " is " + Hex(actual) + ", expected " + Hex(wanted) + " (level nearest to the exact product)");
             }
         }
