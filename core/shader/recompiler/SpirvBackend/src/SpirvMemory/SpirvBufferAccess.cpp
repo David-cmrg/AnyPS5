@@ -170,6 +170,10 @@ void EmitLdsBufferBase(SpirvEmitterState& state) {
     if (ShaderWorkgroupInput(state) == nullptr || state.program.Resources().stage != IrShaderStage::Compute || state.program.Info().sharedMemoryBytes != LdsDwordCount(state) * 4u) {
         FailEmit("device memory LDS does not match the compute program's LDS size");
     }
+    if (state.splitState) {
+        state.ldsBufferBase = EmitBinaryU32(state, spv::OpIMul, SplitSliceGroup(state), ConstantU32(state, WorkgroupMemoryStrideDwords(state.program.Info())));
+        return;
+    }
     const auto groups = [&](std::uint32_t component) {
         const auto pointer = state.module.AllocateId();
         const auto value = state.module.AllocateId();

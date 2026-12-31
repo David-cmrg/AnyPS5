@@ -1,0 +1,15 @@
+# shader
+
+## change [Split table calls]
+
+- [Split table calls](../../../core/shader/recompiler/ControlFlow/src/GraphBuilder.cpp) - with `APS5_SPLIT_TABLE_CALLS`, a compute table call in a waterfall loop runs as an entry part, one part per callee and a resume part, in slices whose saved state fits in `APS5_SPLIT_STATE_BYTES`, with barriers between parts that the console lacks. An indirect dispatch runs `APS5_SPLIT_SLICES` slices, so later groups are not run. Not handled: a callee that writes a register the loop reads (the replay runs without the other callees, so its picks can differ), and code after the loop that reads a scalar register a callee wrote (it sees the value from before the loop). Goto variables are not saved. A callee that accesses LDS does not split. Every part stops with a reported fault after 2^12 loop exits per invocation, so a longer loop is cut short. A part whose scratch is in device memory, or whose state exceeds `maxStorageBufferRange`, throws. Split dispatches use no recipes and no dispatch cache.
+
+## add Functional
+
+- [Memory in continued table calls](../../../core/shader/recompiler/ControlFlow/src/GraphBuilder.cpp) - not handled: a scalar load before the loop that reads what the program writes there reads it again in every round, and LDS reached only through flat addresses is not recognised: it does not outlive a part, and a flat load before the loop reads it again. Refused, so the call is linked instead: a flat or scratch store before the loop, GDS or GWS accesses, an `s_barrier` in the program or a callee, and a load or atomic as below in another loop before the loop around the call. LDS accesses, buffer, image and global memory writes, and the vector loads that run before such a write, run only in the entry part, which hands the values they returned to the later parts. The LDS of a program or callee that accesses it lives in a device memory buffer that all parts of a slice share, which is slower than workgroup memory.
+
+# libSceAgcDriver
+
+## change [Continued table calls]
+
+- [Continued table calls](../../../core/libs/prx/libSceAgcDriver/Execution/src/Driver/Dispatch/Dispatch.cpp) (libSceAgcDriver) - a table call that [`ContinueTableCall`](../../../core/shader/recompiler/ControlFlow/src/GraphBuilder.cpp) takes outside a waterfall loop runs in rounds: an entry part stops each wave at the call, the driver reads the targets back, runs the parts of the called targets and a resume part, and repeats until no lane calls, at most 2^12 rounds. The callee and resume parts run the code before the loop again, except for the accesses under Memory in continued table calls; other loads must read the same. A scalar register that only callees write is compiled as its value from before the loop; a lane whose saved value differs records a `SplitState` fault instead. The wait for the GPU after every entry and resume part makes it slow: on an RX 9070, PPSA01317's photo scenes run at 1.5 frames per second (about 450 ms in one dispatch). A target outside the call table throws.

@@ -581,6 +581,14 @@ void TranslationContext::TranslateSplitState(const SplitStateAbi::Plan& plan, co
         store(target + 1u, ir.Constant(0u), done);
         return;
     }
+    case Action::KeepSharedMemory:
+        return;
+    case Action::SaveResult:
+        store(base + SlotCount(plan.registers) + point.resultSlot, ir.GetVectorReg(static_cast<VectorReg>(point.resultRegister)), always);
+        return;
+    case Action::LoadResult:
+        ir.SetVectorReg(static_cast<VectorReg>(point.resultRegister), load(base + SlotCount(plan.registers) + point.resultSlot));
+        return;
     case Action::LoadTarget:
         ir.SetScalarReg(static_cast<ScalarReg>(plan.targetRegister), load(target));
         ir.SetScalarReg(static_cast<ScalarReg>(plan.targetRegister + 1u), load(target + 1u));

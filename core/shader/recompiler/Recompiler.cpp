@@ -191,7 +191,7 @@ std::uint32_t DeviceMemoryLdsBytes(const RecompileRequest& request, std::uint32_
     const auto bytes = static_cast<std::uint64_t>(request.context.compute->ldsSizeDwords) * 4u;
     const auto lockBytes = request.target.sharedInt64Atomics && request.target.spirvVersion >= 0x00010400u && request.context.compute->ldsSizeDwords >= 2u ? 0u : 4u;
     const auto scratchBytes = request.context.compute->scratchDwords != 0u ? 4u : 0u;
-    return bytes + lockBytes + scratchBytes + reservedWorkgroupBytes > request.target.maxWorkgroupSharedMemoryBytes ? static_cast<std::uint32_t>(bytes) : 0u;
+    return SplitStateAbi::KeepsSharedMemory(request.context.splitState) || bytes + lockBytes + scratchBytes + reservedWorkgroupBytes > request.target.maxWorkgroupSharedMemoryBytes ? static_cast<std::uint32_t>(bytes) : 0u;
 }
 
 std::uint64_t WorkgroupInvocations(const IrProgram& program, const ShaderWorkgroupInputInfo& workgroup, bool computeDerivatives) {

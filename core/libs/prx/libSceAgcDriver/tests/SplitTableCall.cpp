@@ -4,10 +4,12 @@
 #include "Recompiler.hpp"
 #include "SpirvBackend/SpirvAnalysis.hpp"
 #include "SplitStateAbi.hpp"
+#include "execution/SharedMemoryLoop.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdio>
 #include <exception>
+#include <initializer_list>
 #include <span>
 #include <spirv/unified1/spirv.hpp>
 #include <stdexcept>
@@ -66,7 +68,7 @@ SpirvTarget SplitTarget() {
     return {0x00401000u, 0x00010300u, 32, BdaAbi::Version, capabilities, extensions, false, {1024, 1024, 64}, 1024, 32768, {}, {}};
 }
 
-RecompileResult RecompileSplit(const SplitTableCallProgram& part, std::span<const std::uint32_t> userData, std::uint64_t address) {
+RecompileResult RecompileSplit(const SplitTableCallProgram& part, std::span<const std::uint32_t> userData, std::uint64_t address, std::uint32_t ldsDwords = 0) {
     const std::span<const std::uint32_t> words(part.code);
     RecompileRequest request{};
     request.shader = {ShaderStage::Compute, address, words, 0, {}};
@@ -74,7 +76,7 @@ RecompileResult RecompileSplit(const SplitTableCallProgram& part, std::span<cons
     request.layout = {0, 0, 0, 128};
     request.context.waveSize = 32;
     request.context.userData = userData;
-    request.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 0u, {true, false, false}, false, 1u};
+    request.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, ldsDwords, {true, false, false}, false, 1u};
     request.context.splitState = part.plan;
     request.useCache = false;
     return Recompile(request);
@@ -164,6 +166,111 @@ void CheckLazyContinuationMatches() {
     }
     CheckSplitModule(RecompileSplit(assigned.entry, userData, 0x710000u), "continued entry");
     CheckSplitModule(RecompileSplit(assigned.resume, userData, 0x730000u), "continued resume");
+}
+
+std::vector<std::uint32_t> SharedCaller(std::initializer_list<std::uint32_t> beforeLoop = {}) {
+    auto caller = SharedMemoryLoop::Caller(32u);
+    caller.insert(std::find(caller.begin(), caller.end(), 0xbefe042au), beforeLoop);
+    return caller;
+}
+
+std::vector<TableCallee> SharedCallees(std::initializer_list<std::uint32_t> entry = {}) {
+    std::vector<TableCallee> callees;
+    for (const auto& code : SharedMemoryLoop::Callees()) callees.push_back({0x10000u * (callees.size() + 1u), code});
+    callees.front().code.insert(callees.front().code.begin(), entry);
+    return callees;
+}
+
+std::string SharedRefusal(const std::vector<std::uint32_t>& caller, const std::vector<TableCallee>& callees) {
+    const auto program = RdnaInstructionDecoder{}.Decode(caller);
+    const auto calls = FindTableCalls(program, SwappcInfo{false, 0u, 14u, 32u});
+    Check(calls.size() == 1u, "the caller that uses LDS holds " + std::to_string(calls.size()) + " table calls, not 1");
+    std::string refusal;
+    return ContinueTableCall(program, calls[0], callees, 56u, refusal).has_value() ? std::string() : refusal;
+}
+
+void CheckSharedMemoryParts(const std::vector<std::uint32_t>& caller, const std::vector<TableCallee>& callees, std::size_t onceBeforeLoop, const std::string& name) {
+    const auto program = RdnaInstructionDecoder{}.Decode(caller);
+    const auto calls = FindTableCalls(program, SwappcInfo{false, 0u, 14u, 32u});
+    Check(calls.size() == 1u, name + " holds " + std::to_string(calls.size()) + " table calls, not 1");
+    std::string refusal;
+    const auto continuation = ContinueTableCall(program, calls[0], callees, 56u, refusal);
+    Check(continuation.has_value(), name + " cannot continue: " + refusal);
+    const auto programs = BuildTableCallContinuation(program, calls[0], callees, *continuation);
+    const std::array<std::uint32_t, 16> userData{};
+    const auto stride = (SharedMemoryLoop::LdsDwords + 2u) & ~1u;
+    const auto check = [&](const SplitTableCallProgram& part, std::uint64_t address, const std::string& partName) {
+        Check(SplitStateAbi::KeepsSharedMemory(part.plan), partName + " does not keep its LDS");
+        const auto result = RecompileSplit(part, userData, address, SharedMemoryLoop::LdsDwords);
+        CheckSplitModule(result, partName);
+        Check(result.workgroupMemoryDwords == stride, partName + " keeps " + std::to_string(result.workgroupMemoryDwords) + " dwords of LDS per workgroup in device memory, expected " + std::to_string(stride));
+    };
+    check(programs.entry, 0x710000u, name + ": entry");
+    check(programs.resume, 0x730000u, name + ": resume");
+    for (std::size_t index = 0; index < programs.callees.size(); ++index) check(*programs.callees[index], 0x720000u + index * 0x1000u, name + ": callee " + std::to_string(index));
+    Check(continuation->prefixAccesses.size() == onceBeforeLoop, name + ": " + std::to_string(continuation->prefixAccesses.size()) + " memory accesses before the loop run once, expected " + std::to_string(onceBeforeLoop));
+    for (const auto& access : continuation->prefixAccesses) {
+        const auto word = access.programCounter / 4u;
+        const auto at = name + ": the memory access at dword " + std::to_string(word);
+        Check(programs.entry.code[word] == caller[word], at + " is missing from the entry part");
+        const auto again = [&](const SplitTableCallProgram& part) { return part.code[word] == caller[word]; };
+        Check(!again(programs.resume), at + " runs again in the resume part");
+        for (const auto& part : programs.callees) Check(!again(*part), at + " runs again in a callee part");
+    }
+}
+
+void CheckImageAccessesRunOnce() {
+    const auto program = RdnaInstructionDecoder{}.Decode(SharedCaller({0xf0001f08u, 0x00061402u, 0xf0201f08u, 0x00061402u, 0xf0443108u, 0x00061802u}));
+    const auto calls = FindTableCalls(program, SwappcInfo{false, 0u, 14u, 32u});
+    Check(calls.size() == 1u, "the caller with image accesses holds " + std::to_string(calls.size()) + " table calls, not 1");
+    std::string refusal;
+    const auto continuation = ContinueTableCall(program, calls[0], SharedCallees(), 56u, refusal);
+    Check(continuation.has_value(), "the caller with image accesses cannot continue: " + refusal);
+    std::size_t found = 0;
+    for (const auto& access : continuation->prefixAccesses) {
+        const auto instruction = std::ranges::find(program.instructions, access.programCounter, &RdnaInstruction::programCounter);
+        if (instruction->family != RdnaInstructionFamily::MIMG) continue;
+        ++found;
+        const auto returned = [&](std::uint32_t reg) { return std::ranges::find(access.resultRegisters, reg) != access.resultRegisters.end(); };
+        if (instruction->op == RdnaOpcode::ImageLoad) Check(returned(20u) && returned(21u) && returned(22u) && returned(23u), "the texel loaded before an image store is not handed on");
+        else if (instruction->op == RdnaOpcode::ImageStore) Check(access.resultRegisters.empty(), "an image store hands on a result");
+        else Check(returned(24u), "the value an image atomic returned is not handed on");
+    }
+    Check(found == 3u, std::to_string(found) + " image accesses before the loop run once, expected 3");
+}
+
+void CheckSharedMemoryContinues() {
+    constexpr std::size_t onceBeforeLoop = 11u;
+    const auto callees = SharedCallees();
+    CheckSharedMemoryParts(SharedCaller(), callees, onceBeforeLoop, "the caller that uses LDS");
+    auto readsFirst = SharedCaller();
+    readsFirst[0] = 0xd8d80000u;
+    readsFirst[1] = 0x0f000000u;
+    CheckSharedMemoryParts(readsFirst, callees, onceBeforeLoop, "the caller that starts with an LDS read");
+    CheckSharedMemoryParts(ContinuedCaller(), callees, 0u, "the caller whose callees alone use LDS");
+    CheckSharedMemoryParts(SharedCaller({0xbe970383u, 0xd8340000u, 0x00000105u, 0x80978117u, 0xbf078017u, 0xbf85fffbu}), callees, onceBeforeLoop + 1u, "the caller that writes LDS in a loop of its own");
+    CheckSharedMemoryParts(SharedCaller({0xbe970383u, 0xe0301000u, 0x80010802u, 0x80978117u, 0xbf078017u, 0xbf85fffbu}), callees, onceBeforeLoop, "the caller that reads a buffer in a loop of its own after its last write");
+    const auto refused = [](const std::string& refusal, std::string_view reason, const std::string& name) {
+        Check(!refusal.empty(), name + " continues");
+        Check(refusal.find(reason) != std::string::npos, name + " is refused for another reason: " + refusal);
+    };
+    constexpr std::string_view readsInLoop = "reads memory in another loop";
+    constexpr std::string_view runsAgain = "every round runs it again";
+    refused(SharedRefusal(SharedCaller({0xbe970383u, 0xd8d80000u, 0x08000005u, 0x80978117u, 0xbf078017u, 0xbf85fffbu}), callees), readsInLoop, "a caller that reads LDS in a loop of its own");
+    refused(SharedRefusal(SharedCaller({0xbe970383u, 0xe0301000u, 0x80010802u, 0xe0701000u, 0x80010002u, 0x80978117u, 0xbf078017u, 0xbf85fff9u}), callees), readsInLoop, "a caller that reads and writes a buffer in a loop of its own");
+    refused(SharedRefusal(SharedCaller({0xdc700000u, 0x007d0002u}), callees), runsAgain, "a caller that stores through a flat address");
+    refused(SharedRefusal(SharedCaller({0xf4900600u, 0xfa000000u}), callees), runsAgain, "a caller that reads the time");
+    refused(SharedRefusal(SharedCaller({0xd8360000u, 0x00000105u}), callees), "accesses GDS or GWS", "a caller that writes GDS");
+    refused(SharedRefusal(SharedCaller({0xbf8a0000u}), callees), "holds an s_barrier", "a caller with an s_barrier");
+    refused(SharedRefusal(SharedCaller(), SharedCallees({0xd8360000u, 0x00000105u})), "accesses GDS or GWS", "a callee that writes GDS");
+    refused(SharedRefusal(SharedCaller(), SharedCallees({0xbf8a0000u})), "holds an s_barrier", "a callee with an s_barrier");
+    const auto waterfall = WaterfallCaller();
+    const auto program = RdnaInstructionDecoder{}.Decode(waterfall);
+    const auto calls = FindTableCalls(program, SwappcInfo{false, 0u, 16u});
+    Check(calls.size() == 1u, "the waterfall caller holds no table call");
+    std::string refusal;
+    Check(!SplitTableCall(program, calls[0], callees, 32u, refusal).has_value(), "a waterfall caller splits although a callee uses LDS");
+    refused(refusal, "accesses LDS", "a waterfall caller whose callee uses LDS");
 }
 
 struct Interpolation {
@@ -288,6 +395,8 @@ int main() {
         CheckSplitPrograms();
         CheckInterpolationAfterCallReadsM0();
         CheckLazyContinuationMatches();
+        CheckSharedMemoryContinues();
+        CheckImageAccessesRunOnce();
         CheckMergedTableCalls();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "split table call: %s\n", error.what());

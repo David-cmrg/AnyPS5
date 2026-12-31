@@ -19,7 +19,7 @@ inline constexpr std::uint32_t GroupListOffsetDword = 6u;
 inline constexpr std::uint32_t RoundDword = 7u;
 inline constexpr std::uint32_t HeaderDwords = 8u;
 
-enum class Action : std::uint32_t { ClearTarget, SaveTarget, Save, Load, SaveSelected, SaveState, LoadTarget, LoadState, StoreTarget, SavePick, LoadPick, SaveMarker, Repeat };
+enum class Action : std::uint32_t { ClearTarget, SaveTarget, Save, Load, SaveSelected, SaveState, LoadTarget, LoadState, StoreTarget, SavePick, LoadPick, SaveMarker, Repeat, SaveResult, LoadResult, KeepSharedMemory };
 enum class Area : std::uint32_t { Exit };
 
 inline constexpr std::uint32_t VectorRegisters = 256u;
@@ -51,7 +51,17 @@ struct Point {
     bool afterInstruction = false;
     Action action = Action::Save;
     Area area = Area::Exit;
+    std::uint32_t resultRegister = 0;
+    std::uint32_t resultSlot = 0;
 };
+
+[[nodiscard]] constexpr bool MovesResult(Action action) {
+    return action == Action::SaveResult || action == Action::LoadResult;
+}
+
+[[nodiscard]] inline std::uint32_t ResultSlots(std::span<const Point> points) {
+    return static_cast<std::uint32_t>(std::ranges::count_if(points, [](const Point& point) { return MovesResult(point.action); }));
+}
 
 struct Plan {
     std::span<const Point> points;
@@ -90,15 +100,21 @@ struct Plan {
 
 inline constexpr std::uint32_t HeaderWords = 6u;
 inline constexpr std::uint32_t PointWords = 4u;
+inline constexpr std::uint32_t ResultRegisterShift = 1u;
+inline constexpr std::uint32_t ResultSlotShift = 9u;
 
 [[nodiscard]] inline std::vector<std::uint32_t> Encode(const Plan& plan) {
-    if (SlotCount(plan.registers) != plan.vectorCount) throw std::invalid_argument("split state plan names registers of " + std::to_string(SlotCount(plan.registers)) + " slots for " + std::to_string(plan.vectorCount) + " slots");
+    const auto slots = SlotCount(plan.registers) + ResultSlots(plan.points);
+    if (slots != plan.vectorCount) throw std::invalid_argument("split state plan names registers of " + std::to_string(slots) + " slots for " + std::to_string(plan.vectorCount) + " slots");
     std::vector<std::uint32_t> words{static_cast<std::uint32_t>(plan.registers.size()), plan.targetRegister, static_cast<std::uint32_t>(plan.selectedTarget), static_cast<std::uint32_t>(plan.selectedTarget >> 32u), plan.pickRegister, plan.markerSlot};
     if (plan.pickRegister >= VectorRegisters) throw std::invalid_argument("split state plan picks register " + std::to_string(plan.pickRegister));
     words.insert(words.end(), plan.registers.begin(), plan.registers.end());
     words.push_back(static_cast<std::uint32_t>(plan.assumed.size()));
     words.insert(words.end(), plan.assumed.begin(), plan.assumed.end());
-    for (const auto& point : plan.points) words.insert(words.end(), {point.programCounter, point.afterInstruction ? 1u : 0u, static_cast<std::uint32_t>(point.action), static_cast<std::uint32_t>(point.area)});
+    for (const auto& point : plan.points) {
+        if (point.resultRegister >= VectorRegisters || point.resultSlot >= 1u << (32u - ResultSlotShift)) throw std::invalid_argument("split state plan moves register " + std::to_string(point.resultRegister) + " through result slot " + std::to_string(point.resultSlot));
+        words.insert(words.end(), {point.programCounter, (point.afterInstruction ? 1u : 0u) | (point.resultRegister << ResultRegisterShift) | (point.resultSlot << ResultSlotShift), static_cast<std::uint32_t>(point.action), static_cast<std::uint32_t>(point.area)});
+    }
     return words;
 }
 
@@ -124,14 +140,27 @@ struct DecodedPlan {
         if (reg < ScalarBase || reg >= ScalarBase + ScalarRegisters || std::find(decoded.registers.begin(), decoded.registers.end(), reg) == decoded.registers.end()) throw std::invalid_argument("split state plan assumes register " + std::to_string(reg));
     }
     for (std::size_t word = pointsAt; word < words.size(); word += PointWords) {
-        if (words[word + 1u] > 1u || words[word + 2u] > static_cast<std::uint32_t>(Action::Repeat) || words[word + 3u] > static_cast<std::uint32_t>(Area::Exit)) throw std::invalid_argument("split state plan holds an unknown point");
-        decoded.points.push_back({words[word], words[word + 1u] != 0u, static_cast<Action>(words[word + 2u]), static_cast<Area>(words[word + 3u])});
+        const auto position = words[word + 1u];
+        if (words[word + 2u] > static_cast<std::uint32_t>(Action::KeepSharedMemory) || words[word + 3u] > static_cast<std::uint32_t>(Area::Exit)) throw std::invalid_argument("split state plan holds an unknown point");
+        const auto action = static_cast<Action>(words[word + 2u]);
+        if (position > 1u && !MovesResult(action)) throw std::invalid_argument("split state plan holds an unknown point");
+        decoded.points.push_back({words[word], (position & 1u) != 0u, action, static_cast<Area>(words[word + 3u]), (position >> ResultRegisterShift) % VectorRegisters, position >> ResultSlotShift});
+    }
+    const auto results = ResultSlots(decoded.points);
+    for (const auto& point : decoded.points) {
+        if (MovesResult(point.action) && point.resultSlot >= results) throw std::invalid_argument("split state plan names result slot " + std::to_string(point.resultSlot) + " of " + std::to_string(results));
     }
     if (words[4] >= VectorRegisters) throw std::invalid_argument("split state plan picks register " + std::to_string(words[4]));
-    decoded.plan = {std::span<const Point>(), std::span<const std::uint32_t>(), SlotCount(decoded.registers), words[1], words[2] | (static_cast<std::uint64_t>(words[3]) << 32u)};
+    decoded.plan = {std::span<const Point>(), std::span<const std::uint32_t>(), SlotCount(decoded.registers) + results, words[1], words[2] | (static_cast<std::uint64_t>(words[3]) << 32u)};
     decoded.plan.pickRegister = words[4];
     decoded.plan.markerSlot = words[5];
     return decoded;
+}
+
+[[nodiscard]] inline bool KeepsSharedMemory(std::span<const std::uint32_t> words) {
+    if (words.empty()) return false;
+    const auto decoded = Decode(words);
+    return std::ranges::any_of(decoded.points, [](const Point& point) { return point.action == Action::KeepSharedMemory; });
 }
 
 }

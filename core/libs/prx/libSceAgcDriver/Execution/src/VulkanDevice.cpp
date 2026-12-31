@@ -1171,6 +1171,7 @@ struct VulkanDevice::State {
     VkDescriptorSetLayout workgroupMemoryLayout = VK_NULL_HANDLE;
     std::shared_ptr<WorkgroupMemory> workgroupMemory;
     std::shared_ptr<WorkgroupMemory> splitStateMemory;
+    std::shared_ptr<WorkgroupMemory> splitSharedMemory;
     std::shared_ptr<WorkgroupMemory> splitSelectMemory;
     VkPipelineLayout splitSelectLayout = VK_NULL_HANDLE;
     VkPipeline splitSelectPipeline = VK_NULL_HANDLE;
@@ -1337,6 +1338,15 @@ struct VulkanDevice::State {
         if (splitStateMemory != nullptr && splitStateMemory->buffer->Size() >= bytes) return splitStateMemory;
         splitStateMemory = StorageMemory(context, std::min<std::uint64_t>((bytes + WorkgroupMemoryGranule - 1u) / WorkgroupMemoryGranule * WorkgroupMemoryGranule, range), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         return splitStateMemory;
+    }
+
+    std::shared_ptr<WorkgroupMemory> SplitSharedMemoryFor(const Graphics::Context& context, std::uint32_t groups, std::uint32_t dwords) {
+        const std::uint64_t range = properties.limits.maxStorageBufferRange;
+        const auto bytes = static_cast<std::uint64_t>(groups) * dwords * sizeof(std::uint32_t);
+        if (bytes > range) throw std::runtime_error("Vulkan dispatch: the LDS of a split table call slice of " + std::to_string(groups) + " workgroups needs " + std::to_string(bytes) + " bytes, over maxStorageBufferRange " + std::to_string(range));
+        if (splitSharedMemory != nullptr && splitSharedMemory->buffer->Size() >= bytes) return splitSharedMemory;
+        splitSharedMemory = StorageMemory(context, std::min<std::uint64_t>((bytes + WorkgroupMemoryGranule - 1u) / WorkgroupMemoryGranule * WorkgroupMemoryGranule, range), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        return splitSharedMemory;
     }
 
     std::shared_ptr<WorkgroupMemory> StorageMemory(const Graphics::Context& context, std::uint64_t size, VkBufferUsageFlags usage) {
@@ -1715,6 +1725,7 @@ struct VulkanDevice::State {
             repeatedFills.clear();
             workgroupMemory.reset();
             splitStateMemory.reset();
+            splitSharedMemory.reset();
             splitSelectMemory.reset();
             if (splitSelectPipeline != VK_NULL_HANDLE) reinterpret_cast<PFN_vkDestroyPipeline>(deviceProc(device, "vkDestroyPipeline"))(device, splitSelectPipeline, nullptr);
             if (splitSelectLayout != VK_NULL_HANDLE) reinterpret_cast<PFN_vkDestroyPipelineLayout>(deviceProc(device, "vkDestroyPipelineLayout"))(device, splitSelectLayout, nullptr);
@@ -7828,7 +7839,7 @@ void VulkanDevice::decideIndirect(RecordedDispatch& record, IndirectOutcome& out
         outcome.cpuReason = 1;
         Graphics::Recorder::CountSync(2);
         recorder.Sync();
-    } else if (record.shader->program->workgroupMemoryDwords != 0) {
+    } else if (record.shader->program->workgroupMemoryDwords != 0 && record.shader->program->splitStateLanes == 0) {
         outcome.cpuReason = 8;
     } else if (labelPending() || state->CopiedWriterOverlaps(arguments, 12)) {
         outcome.cpuReason = 2;
@@ -7952,10 +7963,10 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     const bool split = record.shader->program->splitStateLanes != 0;
     if (split) {
         Graphics::Require(splitSlice.has_value(), "Vulkan dispatch: a split table call part is recorded outside its slice");
-        Graphics::Require(record.shader->program->workgroupMemoryDwords == 0 && record.shader->program->scratchPoolSlotDwords == 0, "Vulkan dispatch: a split table call part keeps its LDS or scratch in device memory, whose slots follow the workgroup of the whole dispatch");
+        Graphics::Require(record.shader->program->scratchPoolSlotDwords == 0, "Vulkan dispatch: a split table call part keeps its scratch in device memory, whose slots follow the workgroup of the whole dispatch");
         Graphics::Require(splitSlice->groups <= limit[0], "Vulkan dispatch: a split table call slice holds more workgroups than maxComputeWorkGroupCount[0]");
     }
-    if (argumentImport == nullptr && record.shader->program->workgroupMemoryDwords != 0 && (record.x > limit[0] || record.y > limit[1] || record.z > limit[2])) {
+    if (!split && argumentImport == nullptr && record.shader->program->workgroupMemoryDwords != 0 && (record.x > limit[0] || record.y > limit[1] || record.z > limit[2])) {
         char counted[128] = "";
         if (record.cpuArguments != 0) std::snprintf(counted, sizeof(counted), " (read on the CPU from the indirect arguments at 0x%llx, cpuReason %d)", static_cast<unsigned long long>(record.cpuArguments), record.cpuReason);
         char text[384];
@@ -8173,7 +8184,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     else resources.Bind(commands, VK_PIPELINE_BIND_POINT_COMPUTE, record.objects->layout);
     if (record.shader->program->bindlessHeap) context.bindlessTable->Heap().Bind(commands, VK_PIPELINE_BIND_POINT_COMPUTE, record.objects->layout, VK_SHADER_STAGE_COMPUTE_BIT);
     if (const auto dwords = record.shader->program->workgroupMemoryDwords; dwords != 0) {
-        auto memory = state->WorkgroupMemoryFor(context, record.x, record.y, record.z, dwords);
+        auto memory = split ? state->SplitSharedMemoryFor(context, splitSlice->groups, dwords) : state->WorkgroupMemoryFor(context, record.x, record.y, record.z, dwords);
         context.Resolved(&Graphics::DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, record.objects->layout, ShaderRecompiler::WorkgroupMemoryDescriptorSet, 1, &memory->set, 0, nullptr);
         recorder.Keep(std::move(memory));
     }

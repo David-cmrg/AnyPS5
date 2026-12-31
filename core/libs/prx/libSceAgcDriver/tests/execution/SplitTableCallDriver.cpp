@@ -9,6 +9,7 @@
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "SharedMemoryLoop.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -73,7 +74,7 @@ constexpr std::size_t ShiftedCalleeOffset = 0x1f800;
 constexpr std::uint32_t FirstTargets = 40;
 constexpr std::uint32_t DisjointTargets = 60;
 
-enum class Mode { Loop, TwoSites, TwoSitesFar, TwoSitesScc, Wide, StraightOver, StraightAt, MisalignedCallee, LongCallees, TableSequence, ManyTargets, WrittenBefore, Async };
+enum class Mode { Loop, TwoSites, TwoSitesFar, TwoSitesScc, Wide, StraightOver, StraightAt, MisalignedCallee, LongCallees, TableSequence, ManyTargets, WrittenBefore, Async, SharedMemory };
 
 struct Callee {
     std::vector<std::uint32_t> code;
@@ -173,14 +174,14 @@ const std::vector<std::uint32_t>& Writer() {
     return code;
 }
 
-void AppendDispatch(std::vector<std::uint32_t>& packet, std::uint64_t code, const std::vector<std::uint32_t>& userData) {
+void AppendDispatch(std::vector<std::uint32_t>& packet, std::uint64_t code, const std::vector<std::uint32_t>& userData, std::uint32_t ldsDwords = 0) {
     SetRegister(packet, 0x20c, static_cast<std::uint32_t>(code >> 8u));
     SetRegister(packet, 0x20d, static_cast<std::uint32_t>(code >> 40u) & 0xffu);
     SetRegister(packet, 0x212, 13u);
     SetRegister(packet, 0x207, Lanes);
     SetRegister(packet, 0x208, 1u);
     SetRegister(packet, 0x209, 1u);
-    SetRegister(packet, 0x213, (static_cast<std::uint32_t>(userData.size()) << 1u) | (1u << 7u));
+    SetRegister(packet, 0x213, (static_cast<std::uint32_t>(userData.size()) << 1u) | (1u << 7u) | (ldsDwords / 128u << 15u));
     for (std::uint32_t i = 0; i < userData.size(); ++i) SetRegister(packet, 0x240 + i, userData[i]);
     packet.insert(packet.end(), {0xc0000000u | (3u << 16u) | (DispatchDirect << 8u), Groups, 1u, 1u, 0x41u});
 }
@@ -214,6 +215,7 @@ std::vector<std::vector<std::uint64_t>> TableStages(Mode mode, const std::array<
         case Mode::TwoSites:
         case Mode::TwoSitesFar:
         case Mode::TwoSitesScc:
+        case Mode::SharedMemory:
             for (std::uint32_t entry = 0; entry < Lanes; ++entry) entries.push_back(targets[entry % 3u]);
             break;
         case Mode::Wide:
@@ -508,7 +510,8 @@ int main(int argc, char** argv) {
             else if (argument == "--many-targets") mode = Mode::ManyTargets;
             else if (argument == "--written-before") mode = Mode::WrittenBefore;
             else if (argument == "--async") mode = Mode::Async;
-            else throw std::runtime_error("usage: [--cpu-rounds] [--short-parts] [--typed-loads] [--two-sites | --two-sites-far | --two-sites-scc | --wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --table-sequence | --many-targets | --written-before | --async]");
+            else if (argument == "--shared-memory") mode = Mode::SharedMemory;
+            else throw std::runtime_error("usage: [--cpu-rounds] [--short-parts] [--typed-loads] [--two-sites | --two-sites-far | --two-sites-scc | --wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --table-sequence | --many-targets | --written-before | --async | --shared-memory]");
         }
         const bool loops = mode != Mode::StraightOver && mode != Mode::StraightAt;
         setenv("APS5_SPLIT_TABLE_CALLS", "1", 1);
@@ -534,14 +537,14 @@ int main(int argc, char** argv) {
             return 0;
         }
         auto* block = NewBlock();
-        const auto caller = mode == Mode::TwoSites ? TwoSiteCaller() : mode == Mode::TwoSitesFar ? TwoSiteFarCaller() : mode == Mode::TwoSitesScc ? TwoSiteSccCaller() : LoopCaller(loops);
+        const auto caller = mode == Mode::TwoSites ? TwoSiteCaller() : mode == Mode::TwoSitesFar ? TwoSiteFarCaller() : mode == Mode::TwoSitesScc ? TwoSiteSccCaller() : mode == Mode::SharedMemory ? SharedMemoryLoop::Caller(Lanes) : LoopCaller(loops);
         const auto callerBytes = caller.size() * sizeof(std::uint32_t);
         auto* callerBlock = callerBytes > WriterOffset ? NewBlock((callerBytes + BlockBytes - 1u) / BlockBytes * BlockBytes) : block + CallerOffset;
         std::memcpy(callerBlock, caller.data(), callerBytes);
         std::array<std::uint64_t, 3> targets{};
         for (std::size_t index = 0; index < Callees().size(); ++index) {
             const auto offset = CalleeOffset + index * 0x100u;
-            auto code = Callees()[index].code;
+            auto code = mode == Mode::SharedMemory ? SharedMemoryLoop::Callees()[index] : Callees()[index].code;
             if (typedLoads && index < 2u) code.insert(code.begin(), {0xbe8303ffu, index == 0u ? 0x91016facu : 0xa1016facu, 0xe0301000u, 0x80000102u, 0xbf8c3f70u, 0xbe8303ffu, 0x31016facu});
             std::memcpy(block + offset, code.data(), code.size() * sizeof(std::uint32_t));
             targets[index] = Address(block + offset);
@@ -614,7 +617,7 @@ int main(int argc, char** argv) {
             const auto batches = AgcDriver::Graphics::Recorder::SubmittedBatches();
             for (std::uint32_t attempt = 0;; ++attempt) {
                 const auto prepared = AgcDriver::DriverDetail::SplitTableCallPartsPrepared();
-                AppendDispatch(packet, Address(callerBlock), userData);
+                AppendDispatch(packet, Address(callerBlock), userData, mode == Mode::SharedMemory ? SharedMemoryLoop::LdsDwords : 0u);
                 Submit(packet);
                 Require(!held || !held->Expired(), "the active split dispatch waited for a background compile slot");
                 AgcDriver::GuestMemory::Read(Address(output), std::as_writable_bytes(std::span(output, Lanes * Groups)));
@@ -650,7 +653,7 @@ int main(int argc, char** argv) {
                 }
             }
             for (std::uint32_t index = 0; index < Lanes * Groups; ++index) {
-                const auto wanted = mode == Mode::TwoSites || mode == Mode::TwoSitesFar || mode == Mode::TwoSitesScc ? Served(Served(input[index], 0u), 1u) : Expected(input[index], index, loops);
+                const auto wanted = mode == Mode::TwoSites || mode == Mode::TwoSitesFar || mode == Mode::TwoSitesScc ? Served(Served(input[index], 0u), 1u) : mode == Mode::SharedMemory ? SharedMemoryLoop::Expected(input[index], 0xdeadbeefu, index % Lanes, Lanes) : Expected(input[index], index, loops);
                 if (output[index] != wanted) {
                     char text[192];
                     std::snprintf(text, sizeof(text), "split table call driver: table %zu of %zu: invocation %u holds 0x%08x, expected 0x%08x", stage + 1u, stages.size(), index, output[index], wanted);

@@ -370,8 +370,14 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
         return text != nullptr ? std::max<std::uint64_t>(std::strtoull(text, nullptr, 0), 1u) : 1u;
     }();
     const auto stateSlots = SplitTableCallStateSlots(split);
-    const auto groupsInRange = (localDevice->StorageBufferRangeLimit() / sizeof(std::uint32_t) - ShaderRecompiler::SplitStateAbi::HeaderDwords) / (static_cast<std::uint64_t>(stateSlots) * lanesPerGroup);
-    const auto groupsInBudget = stateBytes / (static_cast<std::uint64_t>(stateSlots) * lanesPerGroup * sizeof(std::uint32_t));
+    std::uint32_t sharedDwords = 0;
+    for (const auto& part : parts) {
+        if (part.result != nullptr) sharedDwords = std::max(sharedDwords, part.result->workgroupMemoryDwords);
+    }
+    const auto rangeDwords = localDevice->StorageBufferRangeLimit() / sizeof(std::uint32_t);
+    const auto stateDwords = static_cast<std::uint64_t>(stateSlots) * lanesPerGroup;
+    const auto groupsInRange = std::min((rangeDwords - ShaderRecompiler::SplitStateAbi::HeaderDwords) / stateDwords, sharedDwords == 0u ? std::numeric_limits<std::uint64_t>::max() : rangeDwords / sharedDwords);
+    const auto groupsInBudget = stateBytes / ((stateDwords + sharedDwords) * sizeof(std::uint32_t));
     const auto groupsPerSlice = std::max<std::uint64_t>(std::min({groupsInRange, groupsInBudget, static_cast<std::uint64_t>(localDevice->WorkGroupCountLimit()[0])}), 1u);
     const std::uint64_t indirectGroups = indirectSlices * std::max(stateLanes / lanesPerGroup, 1u);
     const auto totalGroups = static_cast<std::uint64_t>(groups[0]) * groups[1] * groups[2];
@@ -402,6 +408,7 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
     std::optional<std::chrono::steady_clock::time_point> recordingSince;
     const auto run = [&](std::size_t part, std::uint64_t slice, bool readTargets, const GroupRuns* runs = nullptr, std::int32_t listed = -1, const std::vector<std::uint64_t>* select = nullptr, bool selectBegin = false) {
         const auto& compiled = *parts[part].result;
+        if (compiled.workgroupMemoryDwords > sharedDwords) throw fail("its parts disagree on the LDS of a workgroup");
         const auto* views = &parts[part].capture->snapshot.registeredImages;
         if (!recordingSince) recordingSince = std::chrono::steady_clock::now();
         try {

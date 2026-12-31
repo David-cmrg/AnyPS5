@@ -99,13 +99,22 @@ struct SplitTableCallPrograms {
 
 [[nodiscard]] SplitTableCallPrograms BuildSplitTableCallPrograms(const RdnaProgram& program, const TableCall& call, std::span<const TableCallee> callees, const TableCallSplit& split, std::uint32_t vectorCount);
 
+struct TableCallPrefixAccess {
+    std::uint32_t programCounter = 0;
+    std::vector<std::uint32_t> resultRegisters;
+};
+
 struct TableCallContinuation {
     std::uint32_t headerProgramCounter = 0;
     std::uint32_t replayProgramCounter = 0;
     std::uint32_t callProgramCounter = 0;
     std::vector<std::uint32_t> registers;
     std::vector<std::uint32_t> assumed;
+    std::vector<TableCallPrefixAccess> prefixAccesses;
+    bool sharedMemory = false;
 };
+
+[[nodiscard]] std::uint32_t TableCallContinuationSlots(const TableCallContinuation& continuation);
 
 [[nodiscard]] std::optional<TableCallContinuation> ContinueTableCall(const RdnaProgram& program, const TableCall& call, std::span<const TableCallee> callees, std::uint32_t vectorCount, std::string& refusal);
 [[nodiscard]] SplitTableCallPrograms BuildTableCallContinuation(const RdnaProgram& program, const TableCall& call, std::span<const TableCallee> callees, const TableCallContinuation& continuation);
@@ -124,6 +133,7 @@ struct TableCallContinuationFrame {
     TableCallContinuation continuation;
     SplitTableCallProgram entry;
     SplitTableCallProgram resume;
+    std::vector<SplitStateAbi::Point> replayPoints;
     std::uint32_t go = 0;
     std::uint32_t startStub = 0;
     std::uint32_t returnProgramCounter = 0;

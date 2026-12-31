@@ -5,6 +5,7 @@
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "Recompiler.hpp"
 #include "SplitStateAbi.hpp"
+#include "SharedMemoryLoop.hpp"
 #include "VulkanTestDevice.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include <algorithm>
@@ -33,6 +34,7 @@ constexpr std::uint32_t Vectors = 56;
 constexpr std::uint32_t UserData = 14;
 constexpr std::uint32_t TableOffset = 0x270;
 constexpr std::uint32_t ReadCopies = 2;
+std::uint32_t LdsDwords = 0;
 
 constexpr std::uint32_t TexelWidth = 64;
 
@@ -65,6 +67,11 @@ const std::vector<ShaderRecompiler::TableCallee>& Callees() {
         {0x20000u, {0x4a0202c0u, 0xbe80200eu}},
         {0x30000u, {0x34020281u, 0xbe80200eu}},
     };
+    return callees;
+}
+
+const std::vector<ShaderRecompiler::TableCallee>& SharedCallees() {
+    static const std::vector<ShaderRecompiler::TableCallee> callees{{0x10000u, SharedMemoryLoop::Callees()[0]}, {0x20000u, SharedMemoryLoop::Callees()[1]}, {0x30000u, SharedMemoryLoop::Callees()[2]}};
     return callees;
 }
 
@@ -137,6 +144,13 @@ std::vector<std::uint32_t> FullExecCaller() {
     return code;
 }
 
+std::vector<std::uint32_t> WaterfallLdsCaller() {
+    auto code = Caller();
+    code.insert(code.begin() + 6, {0x340a0082u, 0xd8340000u, 0x00000105u, 0xd8000000u, 0x00000005u});
+    code.insert(code.end() - 3, {0xd8d80000u, 0x07000005u, 0x4a020f01u});
+    return code;
+}
+
 std::vector<std::uint32_t> HeapCaller() {
     auto code = Caller();
     code.insert(code.end() - 3, {
@@ -176,6 +190,14 @@ std::uint32_t ExpectedLoop(std::uint32_t index) {
     const auto calls = (index % Lanes & 3u) + 1u;
     for (std::uint32_t call = 0; call < calls; ++call) value = Served(value, call);
     return value;
+}
+
+std::uint32_t ExpectedShared(std::uint32_t index) {
+    return SharedMemoryLoop::Expected(Input[index], 0xdeadbeefu, index % Lanes, Lanes);
+}
+
+std::uint32_t ExpectedWaterfallLds(std::uint32_t index) {
+    return Expected(index) + Input[index] + index % Lanes;
 }
 
 std::uint32_t ExpectedRepeat(std::uint32_t index) {
@@ -249,7 +271,7 @@ ShaderRecompiler::RecompileResult Compile(std::span<const std::uint32_t> code, s
         {reinterpret_cast<std::uintptr_t>(Table.data()), std::as_bytes(std::span(Table))},
         {reinterpret_cast<std::uintptr_t>(Images.data()), std::as_bytes(std::span(Images))},
     }};
-    ShaderRecompiler::ShaderComputeStageInfo compute{{Lanes, 1, 1}, 0u, {true, false, false}, false, 1};
+    ShaderRecompiler::ShaderComputeStageInfo compute{{Lanes, 1, 1}, LdsDwords, {true, false, false}, false, 1};
     if (threadDimensions) compute.partialThreads = {~0u, ~0u, ~0u};
     ShaderRecompiler::RecompileRequest request{
         {ShaderStage::Compute, address, code, 0, {}},
@@ -275,10 +297,10 @@ void Check(const char* name, std::uint32_t (*expectedOf)(std::uint32_t) = Expect
     }
 }
 
-void RunLinked(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, const ShaderRecompiler::RdnaProgram& program, const ShaderRecompiler::TableCall& call, std::uint32_t (*expectedOf)(std::uint32_t) = Expected) {
+void RunLinked(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, const ShaderRecompiler::RdnaProgram& program, const ShaderRecompiler::TableCall& call, std::uint32_t (*expectedOf)(std::uint32_t) = Expected, const std::vector<ShaderRecompiler::TableCallee>& served = Callees()) {
     Prepare();
     const std::vector<ShaderRecompiler::TableCall> calls{call};
-    const std::vector<std::vector<ShaderRecompiler::TableCallee>> callees{Callees()};
+    const std::vector<std::vector<ShaderRecompiler::TableCallee>> callees{served};
     const auto linked = ShaderRecompiler::LinkCalls(program, {}, {}, calls, callees);
     const auto result = Compile(linked.code, linked.fallbacks, {}, 0x700000u, target);
     device.Dispatch(result, Groups, 1, 1, {}, 0x700000u);
@@ -286,7 +308,7 @@ void RunLinked(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTar
     Check("linked", expectedOf);
 }
 
-void RunContinued(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, const ShaderRecompiler::SplitTableCallPrograms& programs, bool gpuRounds = false) {
+void RunContinued(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, const ShaderRecompiler::SplitTableCallPrograms& programs, bool gpuRounds = false, std::uint32_t (*expectedOf)(std::uint32_t) = ExpectedLoop) {
     Prepare();
     Require(programs.continuation, "the loop caller's programs do not continue across dispatches");
     std::vector<const ShaderRecompiler::SplitTableCallProgram*> parts{&programs.entry};
@@ -296,6 +318,8 @@ void RunContinued(AgcDriver::VulkanDevice& device, const ShaderRecompiler::Spirv
     for (std::size_t part = 0; part < parts.size(); ++part) {
         results.push_back(Compile(parts[part]->code, {}, parts[part]->plan, 0x740000u + part * 0x1000u, target));
         Require(results.back().splitStateLanes == Lanes, "continued part " + std::to_string(part) + " reports " + std::to_string(results.back().splitStateLanes) + " lanes per workgroup");
+        const auto shared = LdsDwords == 0u ? 0u : (LdsDwords + 2u) & ~1u;
+        Require(results.back().workgroupMemoryDwords == shared, "continued part " + std::to_string(part) + " keeps " + std::to_string(results.back().workgroupMemoryDwords) + " dwords of LDS per workgroup in device memory, expected " + std::to_string(shared));
     }
     const auto capacity = SliceGroups * Lanes;
     for (std::uint32_t slice = 0; slice * SliceGroups < Groups; ++slice) {
@@ -348,7 +372,7 @@ void RunContinued(AgcDriver::VulkanDevice& device, const ShaderRecompiler::Spirv
         }
     }
     device.WaitIdle();
-    Check("continued", ExpectedLoop);
+    Check(LdsDwords == 0u ? "continued" : "continued with LDS", expectedOf);
 }
 
 bool SharesCallees(const std::vector<std::uint32_t>& code, const std::vector<ShaderRecompiler::TableCallee>& callees, const std::string& name) {
@@ -650,6 +674,30 @@ int main(int argc, char** argv) {
             for (const auto& part : continued.callees) RequireChainBeforeCallee(part->code);
             RunContinued(*device, target, continued);
             RunContinued(*device, target, continued, true);
+            LdsDwords = SharedMemoryLoop::LdsDwords;
+            const auto sharedCaller = SharedMemoryLoop::Caller(Lanes);
+            const auto sharedProgram = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(sharedCaller);
+            const auto sharedCalls = ShaderRecompiler::FindTableCalls(sharedProgram, swappc);
+            Require(sharedCalls.size() == 1u, "the loop caller that uses LDS holds " + std::to_string(sharedCalls.size()) + " table calls");
+            RunLinked(*device, target, sharedProgram, sharedCalls[0], ExpectedShared, SharedCallees());
+            const auto sharedContinuation = ShaderRecompiler::ContinueTableCall(sharedProgram, sharedCalls[0], SharedCallees(), Vectors, loopRefusal);
+            Require(sharedContinuation.has_value(), "the loop caller that uses LDS cannot continue: " + loopRefusal);
+            const auto sharedPrograms = ShaderRecompiler::BuildTableCallContinuation(sharedProgram, sharedCalls[0], SharedCallees(), *sharedContinuation);
+            RunContinued(*device, target, sharedPrograms, false, ExpectedShared);
+            RunContinued(*device, target, sharedPrograms, true, ExpectedShared);
+            const auto waterfallLdsCaller = WaterfallLdsCaller();
+            const auto waterfallLdsProgram = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(waterfallLdsCaller);
+            const auto waterfallLdsCalls = ShaderRecompiler::FindTableCalls(waterfallLdsProgram, swappc);
+            Require(waterfallLdsCalls.size() == 1u, "the waterfall caller that uses LDS holds " + std::to_string(waterfallLdsCalls.size()) + " table calls");
+            const auto waterfallLdsSplit = ShaderRecompiler::SplitTableCall(waterfallLdsProgram, waterfallLdsCalls[0], Callees(), Lanes, loopRefusal);
+            Require(waterfallLdsSplit.has_value(), "the waterfall caller that uses LDS cannot split: " + loopRefusal);
+            const auto waterfallLdsPrograms = ShaderRecompiler::BuildSplitTableCallPrograms(waterfallLdsProgram, waterfallLdsCalls[0], Callees(), *waterfallLdsSplit, Vectors);
+            auto smallLdsTarget = target;
+            smallLdsTarget.maxWorkgroupSharedMemoryBytes = LdsDwords * 2u;
+            RunSplit(*device, target, waterfallLdsPrograms, false, false, ExpectedWaterfallLds);
+            RunSplit(*device, smallLdsTarget, waterfallLdsPrograms, false, false, ExpectedWaterfallLds);
+            RunSplit(*device, smallLdsTarget, waterfallLdsPrograms, true, false, ExpectedWaterfallLds, true);
+            LdsDwords = 0u;
             std::printf("wave%u on host subgroup %u passed\n", lanes, target.subgroupSize);
         }
         std::puts("split table call run tests passed");
