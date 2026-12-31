@@ -886,6 +886,26 @@ bool EachSubtag(std::string& variant, Visit visit) {
     }
 }
 
+std::string SourceLocale(const char* localeID, std::int32_t& status) {
+    const std::string_view id(localeID);
+    if (id.find('@') != std::string_view::npos || ShortestSubtag(id) != 1) return std::string(id);
+    std::string buffer(kFullNameCapacity, '\0');
+    std::int32_t local = 0;
+    std::int32_t length = uloc_forLanguageTag(localeID, buffer.data(), static_cast<std::int32_t>(buffer.size()), nullptr, &local);
+    if (local == Icu::BufferOverflow || local == Icu::NotTerminated) {
+        buffer.assign(static_cast<std::size_t>(length) + 1, '\0');
+        local = 0;
+        length = uloc_forLanguageTag(localeID, buffer.data(), static_cast<std::int32_t>(buffer.size()), nullptr, &local);
+    }
+    if (local > 0) {
+        status = Icu::IllegalArgument;
+        return std::string(id);
+    }
+    if (length <= 0) return std::string(id);
+    buffer.resize(static_cast<std::size_t>(length));
+    return buffer;
+}
+
 struct ToTag {
     const std::string& canonical;
     bool strict;
@@ -1009,9 +1029,11 @@ struct ToTag {
 
     void Keywords() {
         if (Failed()) return;
+        const std::string id = SourceLocale(canonical.c_str(), status);
+        if (Failed()) return;
         std::vector<std::string> names;
         bool present = false;
-        if (const std::int32_t error = KeywordNames(canonical, names, present); error != 0) {
+        if (const std::int32_t error = KeywordNames(id, names, present); error != 0) {
             status = error;
             return;
         }
@@ -1021,7 +1043,7 @@ struct ToTag {
         std::vector<std::string> attributes;
         for (const std::string& name : names) {
             std::string value;
-            if (KeywordValue(canonical, name, value) != 0) {
+            if (KeywordValue(id, name, value) != 0) {
                 if (strict) {
                     status = Icu::IllegalArgument;
                     return;
@@ -1127,26 +1149,6 @@ struct ToTag {
         sink += text;
     }
 };
-
-std::string SourceLocale(const char* localeID, std::int32_t& status) {
-    const std::string_view id(localeID);
-    if (id.find('@') != std::string_view::npos || ShortestSubtag(id) != 1) return std::string(id);
-    std::string buffer(kFullNameCapacity, '\0');
-    std::int32_t local = 0;
-    std::int32_t length = uloc_forLanguageTag(localeID, buffer.data(), static_cast<std::int32_t>(buffer.size()), nullptr, &local);
-    if (local == Icu::BufferOverflow || local == Icu::NotTerminated) {
-        buffer.assign(static_cast<std::size_t>(length) + 1, '\0');
-        local = 0;
-        length = uloc_forLanguageTag(localeID, buffer.data(), static_cast<std::int32_t>(buffer.size()), nullptr, &local);
-    }
-    if (local > 0) {
-        status = Icu::IllegalArgument;
-        return std::string(id);
-    }
-    if (length <= 0) return std::string(id);
-    buffer.resize(static_cast<std::size_t>(length));
-    return buffer;
-}
 
 std::string Canonical(const std::string& source, std::int32_t& status) {
     if (source.empty()) return std::string();
