@@ -4398,7 +4398,9 @@ void ShaderResources::buildComplete() {
             source.singleLevelImage = source.mipmappedImage = false;
             source.pinnedLod.reset();
             source.opaqueBlackPairings.clear();
+            source.borderFormats.clear();
             source.borderMapping.reset();
+            source.hostBorder.reset();
         }
         for (const auto& deferred : deferredImages) resolveImageBinding(*deferred.binding, bindings[deferred.index], std::span<const std::shared_ptr<Sampler>>(samplers).subspan(deferred.firstSampler, deferred.samplerCount));
         previousSampled = {};
@@ -8181,7 +8183,7 @@ void ShaderResources::addImageBinding(const ShaderRecompiler::DescriptorBinding&
                 resource.compareEnable = compareEnable;
                 samplers.push_back(std::make_shared<Sampler>(context, resource));
             }
-            samplerSources.push_back({{words[0], words[1], words[2], words[3]}, compareEnable, unnormalized, integerBorder, scaled, false, false, std::nullopt, {}, std::nullopt, tableColor});
+            samplerSources.push_back({{words[0], words[1], words[2], words[3]}, compareEnable, unnormalized, integerBorder, scaled, false, false, std::nullopt, {}, {}, std::nullopt, std::nullopt, tableColor});
             item.imageAllocations.push_back(samplers.size() - 1);
         }
         Require(samplers.size() <= context.limits.maxDescriptorSetSamplers, "pipeline sampler descriptors exceed device limits");
@@ -8335,21 +8337,38 @@ std::shared_ptr<Texture> ShaderResources::fastTexture(ImageRecord& record) {
     return std::move(record.texture);
 }
 
+std::optional<HostBorder> ShaderResources::hostBorder(std::size_t index) const {
+    const auto& source = samplerSources[index];
+    const auto host = CommonHostBorder(context, *samplers[index], source.borderMapping, source.borderFormats);
+    if (!host.has_value()) return std::nullopt;
+    for (const auto& table : tableStages) {
+        if (table.images == nullptr || index < table.firstSampler || index - table.firstSampler >= table.samplerCount) continue;
+        const auto sampler = index - table.firstSampler;
+        for (std::size_t element = 0; element < table.images->count; ++element) {
+            if (sampler >= 64u || ((table.images->imageSamplers.at(element) >> sampler) & 1u) == 0u) continue;
+            const auto format = (table.images->guestDescriptor.at(element * 8u + 1u) >> 20u) & 0x1ffu;
+            if (samplers[index]->HostBorderFor(context, format) != host) return std::nullopt;
+        }
+    }
+    return host;
+}
+
 void ShaderResources::applySamplerVariants() {
     for (std::size_t index = 0; index < samplerSources.size(); ++index) {
         auto& source = samplerSources[index];
         source.borderMapping = OpaqueBlackBorderMapping(context, source.opaqueBlackPairings);
+        source.hostBorder = hostBorder(index);
         const auto variant = SingleLevelSamplerWords(source.words, source.singleLevelImage, source.mipmappedImage);
-        if (!variant.has_value() && !source.pinnedLod.has_value() && !source.borderMapping.has_value()) continue;
+        if (!variant.has_value() && !source.pinnedLod.has_value() && !source.borderMapping.has_value() && !source.hostBorder.has_value()) continue;
         const auto variantWords = variant.has_value() ? *variant : source.words;
         const auto words = source.pinnedLod.has_value() ? PinnedLodSamplerWords(variantWords, *source.pinnedLod) : variantWords;
         const auto* color = source.tableColor.has_value() ? &*source.tableColor : nullptr;
         if (context.samplerCache != nullptr && !SamplerCacheDisabled()) {
-            samplers[index] = context.samplerCache->Get(context, words, source.compareEnable, source.unnormalized, true, source.integerBorder, source.borderMapping, color, source.scaled);
+            samplers[index] = context.samplerCache->Get(context, words, source.compareEnable, source.unnormalized, true, source.integerBorder, source.borderMapping, color, source.scaled, source.hostBorder);
         } else {
             auto resource = DecodeSamplerResource(words, source.unnormalized, true, source.integerBorder, color, source.scaled);
             resource.compareEnable = source.compareEnable;
-            samplers[index] = std::make_shared<Sampler>(context, resource, source.borderMapping);
+            samplers[index] = std::make_shared<Sampler>(context, resource, source.borderMapping, source.hostBorder);
         }
     }
 }
@@ -8424,12 +8443,13 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
             if (forcedSrgb && !texture->HasSrgbView()) Require(false, "a texture of guest format " + std::to_string(resource.format) + ", which is not sRGB and has no sRGB view, is sampled through a sampler that forces sRGB decoding, which is not implemented");
             if (!shaderSamplers.empty()) {
                 const bool singleLevel = DescriptorSingleLevel(words);
-                const OpaqueBlackPairing pairing{{texture->ViewComponents(), forcedSrgb || IsSrgbViewFormat(texture->ViewFormat())}, {resource.dstSelX, resource.dstSelY, resource.dstSelZ, resource.dstSelW}};
+                const OpaqueBlackPairing pairing{{texture->ViewComponents(), forcedSrgb || IsSrgbViewFormat(texture->ViewFormat())}, {resource.dstSelX, resource.dstSelY, resource.dstSelZ, resource.dstSelW}, resource.format};
                 const auto firstSampler = static_cast<std::size_t>(shaderSamplers.data() - samplers.data());
                 ForEachPairedSampler(binding.imageSamplers[element], shaderSamplers.size(), [&](std::uint32_t sampler) {
                     auto& source = samplerSources.at(firstSampler + sampler);
                     (singleLevel ? source.singleLevelImage : source.mipmappedImage) = true;
                     if (!context.borderColorSwizzleFromImage && shaderSamplers[sampler]->ReadsOpaqueBlackBorder()) source.opaqueBlackPairings.push_back(pairing);
+                    if (shaderSamplers[sampler]->ReadsBorder()) source.borderFormats.push_back(resource.format);
                 });
             }
             if (words.size() == 8) {
@@ -9013,7 +9033,7 @@ void ShaderResources::resolveImageTables() {
                 RequireBorderSwizzle(resource.bcSwizzle, binding.imageSamplers.at(element), stageSamplers);
                 const bool forcedSrgb = forcesSrgb(element, resource);
                 if (forcedSrgb && !texture->HasSrgbView()) Require(false, "a texture of guest format " + std::to_string(resource.format) + ", which is not sRGB and has no sRGB view, is sampled through a sampler that forces sRGB decoding, which is not implemented");
-                static_cast<void>(CheckOpaqueBlackPairing(context, {{texture->ViewComponents(), forcedSrgb || IsSrgbViewFormat(texture->ViewFormat())}, {resource.dstSelX, resource.dstSelY, resource.dstSelZ, resource.dstSelW}}, binding.imageSamplers.at(element), stageSamplers));
+                static_cast<void>(CheckOpaqueBlackPairing(context, {{texture->ViewComponents(), forcedSrgb || IsSrgbViewFormat(texture->ViewFormat())}, {resource.dstSelX, resource.dstSelY, resource.dstSelZ, resource.dstSelW}, resource.format}, binding.imageSamplers.at(element), stageSamplers));
                 RequireDisablesDegammaOn(resource.format, binding.imageSamplers.at(element), stageSamplers);
                 const auto numeric = ShaderRecompiler::DepthBitsTextureWidth(words[1], words[3]) != 0u ? ShaderRecompiler::IrTextureNumericClass::Float : ShaderRecompiler::SampledTextureNumericClass(static_cast<ShaderRecompiler::IrBufferFormat>(resource.format));
                 const bool integerImage = HasStencil(texture->ViewFormat()) ? numeric == ShaderRecompiler::IrTextureNumericClass::Uint || numeric == ShaderRecompiler::IrTextureNumericClass::Sint : IntegerFormat(texture->ViewFormat());

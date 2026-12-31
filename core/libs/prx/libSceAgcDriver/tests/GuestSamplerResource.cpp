@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <span>
@@ -105,6 +106,8 @@ struct SamplerCapture {
     bool borderMapping = false;
     VkComponentMapping borderComponents{};
     bool borderSrgb = false;
+    VkBorderColor borderColor = VK_BORDER_COLOR_MAX_ENUM;
+    std::optional<HostBorder> customBorder;
     VkSamplerCreateFlags flags = 0;
     bool anisotropyEnable = false;
     float maxAnisotropy = 0.0f;
@@ -126,6 +129,7 @@ VKAPI_ATTR VkResult VKAPI_CALL captureCreateSampler(VkDevice, const VkSamplerCre
     samplerCapture.created = true;
     samplerCapture.next = info->pNext;
     samplerCapture.flags = info->flags;
+    samplerCapture.borderColor = info->borderColor;
     samplerCapture.anisotropyEnable = info->anisotropyEnable == VK_TRUE;
     samplerCapture.maxAnisotropy = info->maxAnisotropy;
     samplerCapture.mipLodBias = info->mipLodBias;
@@ -136,6 +140,10 @@ VKAPI_ATTR VkResult VKAPI_CALL captureCreateSampler(VkDevice, const VkSamplerCre
     const auto* reduction = static_cast<const VkSamplerReductionModeCreateInfoEXT*>(info->pNext);
     if (reduction != nullptr && reduction->sType == VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO_EXT && reduction->pNext == nullptr) samplerCapture.reductionMode = reduction->reductionMode;
     for (const auto* next = static_cast<const VkBaseInStructure*>(info->pNext); next != nullptr; next = next->pNext) {
+        if (next->sType == VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT) {
+            const auto* custom = reinterpret_cast<const VkSamplerCustomBorderColorCreateInfoEXT*>(next);
+            samplerCapture.customBorder = HostBorder{{custom->customBorderColor.uint32[0], custom->customBorderColor.uint32[1], custom->customBorderColor.uint32[2], custom->customBorderColor.uint32[3]}, custom->format};
+        }
         if (next->sType != VK_STRUCTURE_TYPE_SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT) continue;
         const auto* border = reinterpret_cast<const VkSamplerBorderColorComponentMappingCreateInfoEXT*>(next);
         samplerCapture.borderMapping = true;
@@ -170,9 +178,9 @@ PFN_vkVoidFunction VKAPI_CALL captureProc(VkDevice, const char* name) {
     return nullptr;
 }
 
-SamplerCapture createSampler(const Context& context, const GuestSamplerResource& resource, const std::optional<BorderComponentMapping>& borderMapping = std::nullopt) {
+SamplerCapture createSampler(const Context& context, const GuestSamplerResource& resource, const std::optional<BorderComponentMapping>& borderMapping = std::nullopt, const std::optional<HostBorder>& hostBorder = std::nullopt) {
     samplerCapture = {};
-    const Sampler sampler(context, resource, borderMapping);
+    const Sampler sampler(context, resource, borderMapping, hostBorder);
     Require(sampler.Handle() != VK_NULL_HANDLE, "sampler test did not create a sampler");
     return samplerCapture;
 }
@@ -524,6 +532,117 @@ void RunBorderComponentMappingTests(const Fields& base) {
     reject([&] { CheckOpaqueBlackPairing(context, plain, 0b1000u, samplers); }, "sampler element 3, which its shader does not bind");
     context.borderColorSwizzleFromImage = true;
     Require(CheckOpaqueBlackPairing(context, reversed, 0b011u, samplers), "a device that swizzles borders from the image view reported an image table texture as disagreeing");
+}
+
+void RunHostOrderBorderTests(const Fields& base) {
+    constexpr auto R = VK_COMPONENT_SWIZZLE_R;
+    constexpr auto G = VK_COMPONENT_SWIZZLE_G;
+    constexpr auto B = VK_COMPONENT_SWIZZLE_B;
+    constexpr auto A = VK_COMPONENT_SWIZZLE_A;
+    constexpr std::uint32_t One = 0x3f800000u;
+    constexpr std::uint32_t Unorm8_8_8_8 = 56u;
+    constexpr std::uint32_t Uint8_8_8_8 = 60u;
+    constexpr std::uint32_t Uint11_11_10 = 34u;
+    constexpr std::uint32_t Uint10_11_11 = 41u;
+    constexpr std::uint32_t Uint2_10_10_10 = 48u;
+    constexpr std::uint32_t Unorm5_6_5 = 133u;
+    constexpr std::uint32_t Unorm5_5_5_1 = 134u;
+    constexpr std::uint32_t Unorm1_5_5_5 = 135u;
+    constexpr std::uint32_t Unorm4_4_4_4 = 136u;
+    const auto bits = [](float value) { return std::bit_cast<std::uint32_t>(value); };
+    std::atomic<std::uint32_t> customSamplers{0};
+    Context context{};
+    context.limits.maxSamplerAnisotropy = 1.0f;
+    context.deviceProc = captureProc;
+    context.borderColorSwizzle = true;
+    context.borderColorSwizzleFromImage = true;
+    context.customBorderColor = true;
+    context.maxCustomBorderColorSamplers = 16u;
+    context.customBorderColorSamplers = &customSamplers;
+
+    const auto host = [&](VkBorderColor border, std::uint32_t format, const BorderColor& table = {}) { return HostOrderBorder(context, border, table, format); };
+    const HostBorder black1_5_5_5{{One, 0u, 0u, 0u}};
+    const HostBorder black4_4_4_4{{0u, 0u, One, 0u}, VK_FORMAT_B4G4R4A4_UNORM_PACK16};
+    Require(host(VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK, Unorm1_5_5_5) == black1_5_5_5, "an opaque black border was not moved to the 1_5_5_5 host channel that holds W");
+    Require(host(VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK, Unorm4_4_4_4) == black4_4_4_4, "an opaque black border was not moved to the 4_4_4_4 host channel that holds W");
+    for (const auto format : {Unorm8_8_8_8, Unorm5_6_5, Unorm5_5_5_1}) Require(!host(VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK, format).has_value(), "a host format whose alpha holds W, or which has no W, was given a custom opaque black border");
+    for (const auto border : {VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE}) {
+        for (const auto format : {Unorm8_8_8_8, Unorm5_6_5, Unorm5_5_5_1, Unorm1_5_5_5, Unorm4_4_4_4}) Require(!host(border, format).has_value(), "a border with four equal components was given a custom border");
+    }
+    const auto packed = [&](VkBorderColor border, std::uint32_t format) {
+        const auto custom = host(border, format);
+        Require(!custom.has_value() || custom->format == VK_FORMAT_UNDEFINED, "a packed integer border names a host format");
+        return custom.has_value() ? std::optional<std::uint32_t>(custom->color[0]) : std::nullopt;
+    };
+    Require(packed(VK_BORDER_COLOR_INT_OPAQUE_WHITE, Uint2_10_10_10) == 0x00401005u && packed(VK_BORDER_COLOR_INT_OPAQUE_BLACK, Uint2_10_10_10) == 0x00400000u, "a 2_10_10_10_UINT border was not packed like a texel");
+    Require(packed(VK_BORDER_COLOR_INT_OPAQUE_WHITE, Uint11_11_10) == 0x00400801u && packed(VK_BORDER_COLOR_INT_OPAQUE_WHITE, Uint10_11_11) == 0x00200401u, "an opaque white border of a three-component packed integer format was not packed like a texel");
+    for (const auto format : {Uint11_11_10, Uint10_11_11}) Require(!packed(VK_BORDER_COLOR_INT_OPAQUE_BLACK, format).has_value(), "an opaque black border of a packed integer format without W was given a custom border");
+    for (const auto border : {VK_BORDER_COLOR_INT_TRANSPARENT_BLACK, VK_BORDER_COLOR_INT_OPAQUE_BLACK, VK_BORDER_COLOR_INT_OPAQUE_WHITE}) Require(!host(border, Uint8_8_8_8).has_value(), "an 8_8_8_8_UINT border was given a custom border");
+    const BorderColor table{bits(0.25f), bits(-1.0f), bits(2.0f), bits(0.75f)};
+    Require(!host(VK_BORDER_COLOR_FLOAT_CUSTOM_EXT, Unorm8_8_8_8, table).has_value(), "an 8_8_8_8_UNORM border color table entry was reordered");
+    Require(host(VK_BORDER_COLOR_FLOAT_CUSTOM_EXT, Unorm1_5_5_5, table) == HostBorder{{table[3], table[2], table[1], table[0]}}, "a border color table entry was not put in the 1_5_5_5 host channel order");
+    Require(host(VK_BORDER_COLOR_FLOAT_CUSTOM_EXT, Unorm5_5_5_1, table) == HostBorder{{table[2], table[1], table[0], table[3]}}, "a border color table entry was not put in the 5_5_5_1 host channel order");
+    Require(host(VK_BORDER_COLOR_FLOAT_CUSTOM_EXT, Unorm4_4_4_4, table) == HostBorder{{0u, One, bits(0.75f), bits(0.25f)}, VK_FORMAT_B4G4R4A4_UNORM_PACK16}, "a border color table entry was not put in the 4_4_4_4 host channel order and range");
+    const BorderColor grey{bits(0.5f), bits(0.5f), bits(0.5f), bits(0.5f)};
+    Require(host(VK_BORDER_COLOR_FLOAT_CUSTOM_EXT, Unorm4_4_4_4, grey) == HostBorder{grey, VK_FORMAT_B4G4R4A4_UNORM_PACK16}, "a 4_4_4_4 border color table entry did not name its host format, which Vulkan requires");
+
+    Fields black = base;
+    black.clampX = 6u;
+    black.borderColorType = 1u;
+    const auto words = pack(black);
+    const auto blackResource = DecodeSamplerResource(words);
+    const auto integerResource = DecodeSamplerResource(words, false, false, true);
+    const auto created = createSampler(context, blackResource, std::nullopt, black4_4_4_4);
+    Require(created.borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT && created.customBorder == black4_4_4_4, "a sampler was created without its host-ordered border");
+    const HostBorder packedBlack{{0x00400000u, 0u, 0u, 1u}};
+    const auto createdInteger = createSampler(context, integerResource, std::nullopt, packedBlack);
+    Require(createdInteger.borderColor == VK_BORDER_COLOR_INT_CUSTOM_EXT && createdInteger.customBorder == packedBlack, "an integer sampler was created without its packed border");
+    const auto plainCreated = createSampler(context, blackResource);
+    Require(plainCreated.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK && !plainCreated.customBorder.has_value() && customSamplers.load() == 0u, "a sampler without a host-ordered border was given a custom one, or a destroyed one stayed counted");
+
+    const Sampler sampler(context, blackResource, std::nullopt, black4_4_4_4);
+    Require(sampler.ReadsBorder() && sampler.ReadsOpaqueBlackBorder() && sampler.AppliedHostBorder() == black4_4_4_4, "a host-ordered border hid the guest's opaque black border");
+    const Sampler integerSampler(context, integerResource);
+    const Sampler clamped(context, DecodeSamplerResource(pack(base)));
+    const auto common = [&](const Sampler& reader, std::initializer_list<std::uint32_t> formats, const std::optional<BorderComponentMapping>& mapping = std::nullopt) { return CommonHostBorder(context, reader, mapping, std::span(formats.begin(), formats.size())); };
+    Require(!common(sampler, {}).has_value(), "a sampler without textures was given a host-ordered border");
+    Require(common(sampler, {Unorm4_4_4_4, Unorm4_4_4_4}) == black4_4_4_4 && common(sampler, {Unorm1_5_5_5}) == black1_5_5_5, "textures of one host order did not reorder their sampler's border");
+    Require(!common(sampler, {Unorm4_4_4_4, Unorm8_8_8_8}).has_value() && !common(sampler, {Unorm8_8_8_8, Unorm1_5_5_5}).has_value(), "textures of different host orders reordered their sampler's border");
+    Require(!common(clamped, {Unorm4_4_4_4}).has_value(), "a sampler that never reads its border was given a host-ordered one");
+
+    context.borderColorSwizzleFromImage = false;
+    Require(!common(sampler, {Unorm4_4_4_4}).has_value(), "a device that does not swizzle borders reordered one without a border component mapping");
+    Require(common(integerSampler, {Uint2_10_10_10}) == packedBlack, "a packed integer border, whose view is not swizzled, needed a border component mapping");
+    const OpaqueBlackPairing keeps{{{A, B, G, R}, false}, {4, 5, 6, 7}, Unorm1_5_5_5};
+    const OpaqueBlackPairing moves{{{R, G, B, A}, false}, {7, 6, 5, 4}, Unorm1_5_5_5};
+    const OpaqueBlackPairing moves4_4_4_4{{{B, G, R, A}, false}, {7, 6, 5, 4}, Unorm4_4_4_4};
+    const OpaqueBlackPairing reversed{{{A, B, G, R}, false}, {7, 6, 5, 4}, Unorm8_8_8_8};
+    const OpaqueBlackPairing withoutAlpha{{{B, G, R, B}, false}, {4, 5, 6, 7}, Unorm5_6_5};
+    Require(!OpaqueBlackBorderMapping(context, std::array{keeps}).has_value(), "a 1_5_5_5 texture that keeps the opaque black border was given a border component mapping");
+    const auto identity = OpaqueBlackBorderMapping(context, std::array{moves});
+    Require(identity.has_value() && SameSwizzles(identity->components, moves.view.components) && common(sampler, {Unorm1_5_5_5}, identity) == black1_5_5_5, "a 1_5_5_5 texture that moves the opaque black border did not get its view's mapping and host order");
+    const auto mapped = OpaqueBlackBorderMapping(context, std::array{moves4_4_4_4});
+    Require(mapped.has_value() && SameSwizzles(mapped->components, moves4_4_4_4.view.components) && common(sampler, {Unorm4_4_4_4}, mapped) == black4_4_4_4, "a 4_4_4_4 texture that moves the opaque black border did not get its view's mapping and host order");
+    const auto alphaless = OpaqueBlackBorderMapping(context, std::array{withoutAlpha});
+    Require(alphaless.has_value() && SameSwizzles(alphaless->components, withoutAlpha.view.components), "a 5_6_5 texture, whose border has no W, kept the host's opaque black border");
+    Require(OpaqueBlackBorderMapping(context, std::array{reversed}).has_value() && !OpaqueBlackBorderMapping(context, std::array{reversed, keeps}).has_value(), "textures of one swizzle and different host orders shared a border component mapping");
+
+    const std::array samplers{std::make_shared<Sampler>(context, blackResource), std::make_shared<Sampler>(context, blackResource, identity, black1_5_5_5)};
+    Require(CheckOpaqueBlackPairing(context, moves, 0b10u, samplers) && !CheckOpaqueBlackPairing(context, moves, 0b01u, samplers) && !CheckOpaqueBlackPairing(context, reversed, 0b10u, samplers), "an image table texture was compared with another border than its sampler's");
+    context.borderColorSwizzleFromImage = true;
+    Require(CheckOpaqueBlackPairing(context, moves, 0b10u, samplers) && !CheckOpaqueBlackPairing(context, moves, 0b01u, samplers) && !CheckOpaqueBlackPairing(context, reversed, 0b10u, samplers) && CheckOpaqueBlackPairing(context, reversed, 0b01u, samplers), "a device that swizzles borders from the image view ignored the host order of an image table texture");
+
+    SamplerCache cache;
+    const auto cached = [&](const std::optional<HostBorder>& border) { return cache.Get(context, words, false, false, false, false, std::nullopt, nullptr, false, border); };
+    const auto unordered = cached(std::nullopt);
+    const auto ordered = cached(black4_4_4_4);
+    Require(unordered != ordered && ordered != cached(black1_5_5_5) && ordered != cached(HostBorder{black4_4_4_4.color}) && ordered == cached(black4_4_4_4) && unordered == cached(std::nullopt) && cache.Misses() == 4u, "the sampler cache mixed samplers of different host-ordered borders");
+
+    context.customBorderColor = false;
+    for (const auto format : {Unorm1_5_5_5, Unorm4_4_4_4}) Require(!host(VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK, format).has_value(), "a device without custom borders was given one");
+    reject([&] { createSampler(context, blackResource, std::nullopt, black4_4_4_4); }, "custom border color samplers are not counted on this device");
+    context.borderColorSwizzleFromImage = false;
+    Require(!OpaqueBlackBorderMapping(context, std::array{moves4_4_4_4}).has_value(), "a texture whose host channel order needs a custom border did not keep the host's border without one");
 }
 
 void RunSamplerCacheDegammaTests(const Fields& base) {
@@ -923,6 +1042,7 @@ void RunGuestSamplerResourceTests() {
     RunSamplerCacheLimitTests(base);
     RunCustomBorderCacheLimitTests(base);
     RunBorderComponentMappingTests(base);
+    RunHostOrderBorderTests(base);
 
     Fields truncated = base;
     truncated.truncCoord = true;

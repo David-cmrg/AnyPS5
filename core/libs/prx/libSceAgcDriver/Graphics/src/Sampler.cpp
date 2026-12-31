@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Sampler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "PipelineSpecialization.hpp"
+#include "IntermediateRepresentation/IrMetadata/BufferFormat.hpp"
 #include "prx/libc/include/General.hpp"
 #include <algorithm>
 #include <bit>
@@ -28,32 +29,69 @@ namespace AgcDriver::Graphics {
             return Swizzles(left.components) == Swizzles(right.components) && left.srgb == right.srgb;
         }
 
-        bool HostOpaqueBlackOne(VkComponentSwizzle swizzle) {
-            return swizzle == VK_COMPONENT_SWIZZLE_ONE || swizzle == VK_COMPONENT_SWIZZLE_A;
+        constexpr std::uint32_t FloatOne = std::bit_cast<std::uint32_t>(1.0f);
+
+        bool IsIntegerBorder(VkBorderColor border) {
+            return border == VK_BORDER_COLOR_INT_TRANSPARENT_BLACK || border == VK_BORDER_COLOR_INT_OPAQUE_BLACK || border == VK_BORDER_COLOR_INT_OPAQUE_WHITE;
         }
 
-        bool GuestOpaqueBlackOne(std::uint8_t dstSel) {
-            return dstSel == 1u || dstSel == 7u;
+        BorderColor GuestBorder(VkBorderColor border, const BorderColor& tableColor) {
+            switch (border) {
+                case VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK: return {0u, 0u, 0u, FloatOne};
+                case VK_BORDER_COLOR_INT_OPAQUE_BLACK: return {0u, 0u, 0u, 1u};
+                case VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE: return {FloatOne, FloatOne, FloatOne, FloatOne};
+                case VK_BORDER_COLOR_INT_OPAQUE_WHITE: return {1u, 1u, 1u, 1u};
+                case VK_BORDER_COLOR_FLOAT_CUSTOM_EXT: return tableColor;
+                default: return {};
+            }
+        }
+
+        std::span<const std::uint32_t> PackedIntegerOffsets(std::uint32_t guestFormat) {
+            static constexpr std::array<std::uint32_t, 3> offsets11_11_10{0u, 11u, 22u};
+            static constexpr std::array<std::uint32_t, 3> offsets10_11_11{0u, 10u, 21u};
+            static constexpr std::array<std::uint32_t, 4> offsets2_10_10_10{0u, 2u, 12u, 22u};
+            switch (static_cast<ShaderRecompiler::IrBufferFormat>(guestFormat)) {
+                case ShaderRecompiler::IrBufferFormat::Format11_11_10UInt: return offsets11_11_10;
+                case ShaderRecompiler::IrBufferFormat::Format10_11_11UInt: return offsets10_11_11;
+                case ShaderRecompiler::IrBufferFormat::Format2_10_10_10UInt: return offsets2_10_10_10;
+                default: return {};
+            }
+        }
+
+        BorderColor HostOpaqueBlack(const Context& context, std::uint32_t guestFormat) {
+            const auto host = HostOrderBorder(context, VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK, {}, guestFormat);
+            return host.has_value() ? host->color : GuestBorder(VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK, {});
+        }
+
+        bool HostOpaqueBlackOne(const BorderColor& host, VkComponentSwizzle swizzle) {
+            if (swizzle < VK_COMPONENT_SWIZZLE_R || swizzle > VK_COMPONENT_SWIZZLE_A) return swizzle == VK_COMPONENT_SWIZZLE_ONE;
+            return host[static_cast<std::size_t>(swizzle - VK_COMPONENT_SWIZZLE_R)] != 0u;
+        }
+
+        bool GuestOpaqueBlackOne(std::uint8_t dstSel, std::uint32_t guestFormat) {
+            return dstSel == 1u || (dstSel == 7u && guestFormat != static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format5_6_5UNorm));
         }
 
         bool KeepsOpaqueBlack(const OpaqueBlackPairing& pairing) {
             for (std::size_t component = 0; component < pairing.dstSel.size(); ++component) {
-                if (GuestOpaqueBlackOne(pairing.dstSel[component]) != (component == 3u)) return false;
+                if (GuestOpaqueBlackOne(pairing.dstSel[component], pairing.guestFormat) != (component == 3u)) return false;
             }
             return true;
         }
 
-        bool SwizzlesLikeGuest(const OpaqueBlackPairing& pairing) {
+        bool SwizzlesLikeGuest(const Context& context, const OpaqueBlackPairing& pairing) {
             const auto swizzles = Swizzles(pairing.view.components);
+            const auto host = HostOpaqueBlack(context, pairing.guestFormat);
             for (std::size_t component = 0; component < swizzles.size(); ++component) {
-                if (HostOpaqueBlackOne(swizzles[component]) != GuestOpaqueBlackOne(pairing.dstSel[component])) return false;
+                if (HostOpaqueBlackOne(host, swizzles[component]) != GuestOpaqueBlackOne(pairing.dstSel[component], pairing.guestFormat)) return false;
             }
             return true;
         }
 
-        bool Compatible(const std::optional<BorderComponentMapping>& mapping, const OpaqueBlackPairing& pairing) {
-            if (mapping.has_value()) return SameMapping(*mapping, pairing.view) && SwizzlesLikeGuest(pairing);
-            return IsIdentityMapping(pairing.view.components) || KeepsOpaqueBlack(pairing);
+        bool Compatible(const Context& context, const std::optional<BorderComponentMapping>& mapping, const OpaqueBlackPairing& pairing) {
+            if (mapping.has_value()) return SameMapping(*mapping, pairing.view) && SwizzlesLikeGuest(context, pairing);
+            if (KeepsOpaqueBlack(pairing)) return true;
+            return IsIdentityMapping(pairing.view.components) && !HostOrderBorder(context, VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK, {}, pairing.guestFormat).has_value();
         }
 
     }
@@ -63,6 +101,14 @@ namespace AgcDriver::Graphics {
     }
 
     namespace {
+
+    bool ClampsToBorder(const GuestSamplerResource& descriptor) {
+        return descriptor.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || descriptor.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || descriptor.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+    }
+
+    bool IsOpaqueBlack(VkBorderColor border) {
+        return border == VK_BORDER_COLOR_INT_OPAQUE_BLACK || border == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+    }
 
     bool IsValidAddressMode(VkSamplerAddressMode mode) {
         switch (mode) {
@@ -108,7 +154,7 @@ namespace AgcDriver::Graphics {
         }
     }
 
-    Sampler::Sampler(const Context& context, const GuestSamplerResource& descriptor, const std::optional<BorderComponentMapping>& borderMapping) : context(context), borderMapping(borderMapping) {
+    Sampler::Sampler(const Context& context, const GuestSamplerResource& descriptor, const std::optional<BorderComponentMapping>& borderMapping, const std::optional<HostBorder>& hostBorder) : context(context), borderColor(descriptor.borderColor), tableColor(descriptor.customBorderColor), borderMapping(borderMapping), hostBorder(hostBorder) {
         Validate(context, descriptor);
         forcesDegamma = descriptor.forceDegamma;
         disablesDegamma = descriptor.disableDegamma && !descriptor.forceDegamma;
@@ -140,20 +186,21 @@ namespace AgcDriver::Graphics {
         info.compareOp = descriptor.compareOp;
         info.minLod = descriptor.minLod;
         info.maxLod = descriptor.maxLod;
-        info.borderColor = descriptor.borderColor;
-        opaqueBlackBorder = ReadsOpaqueBlackBorder(descriptor);
+        info.borderColor = !hostBorder.has_value() ? descriptor.borderColor : IsIntegerBorder(descriptor.borderColor) ? VK_BORDER_COLOR_INT_CUSTOM_EXT : VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
+        readsBorder = ClampsToBorder(descriptor);
         info.unnormalizedCoordinates = descriptor.unnormalizedCoordinates ? VK_TRUE : VK_FALSE;
         if (descriptor.nonSeamlessCube && context.nonSeamlessCubeMap) info.flags |= VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT;
         VkSamplerCustomBorderColorCreateInfoEXT custom{VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT};
-        if (descriptor.borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT) {
-            Require(context.customBorderColorSamplers != nullptr, "custom border color samplers are not counted on this device");
+        if (info.borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT || info.borderColor == VK_BORDER_COLOR_INT_CUSTOM_EXT) {
+            Require(context.customBorderColor && context.customBorderColorSamplers != nullptr, "custom border color samplers are not counted on this device");
             if (context.customBorderColorSamplers->fetch_add(1) >= context.maxCustomBorderColorSamplers) {
                 context.customBorderColorSamplers->fetch_sub(1);
-                Require(false, "border color table samplers exceed the device's maxCustomBorderColorSamplers of " + std::to_string(context.maxCustomBorderColorSamplers));
+                Require(false, "custom border color samplers exceed the device's maxCustomBorderColorSamplers of " + std::to_string(context.maxCustomBorderColorSamplers));
             }
             customBorder = true;
-            for (std::size_t component = 0; component < 4; ++component) custom.customBorderColor.float32[component] = std::bit_cast<float>(descriptor.customBorderColor[component]);
-            custom.format = VK_FORMAT_UNDEFINED;
+            const auto& color = hostBorder.has_value() ? hostBorder->color : descriptor.customBorderColor;
+            std::copy(color.begin(), color.end(), std::begin(custom.customBorderColor.uint32));
+            custom.format = hostBorder.has_value() ? hostBorder->format : VK_FORMAT_UNDEFINED;
             custom.pNext = info.pNext;
             info.pNext = &custom;
         }
@@ -183,21 +230,29 @@ namespace AgcDriver::Graphics {
         return requiresFilterMinmax;
     }
 
+    bool Sampler::ReadsBorder() const {
+        return readsBorder;
+    }
+
     bool Sampler::ReadsOpaqueBlackBorder() const {
-        return opaqueBlackBorder;
+        return readsBorder && IsOpaqueBlack(borderColor);
     }
 
     bool Sampler::ReadsOpaqueBlackBorder(const GuestSamplerResource& descriptor) {
-        const bool clampsToBorder = descriptor.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || descriptor.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || descriptor.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-        return clampsToBorder && (descriptor.borderColor == VK_BORDER_COLOR_INT_OPAQUE_BLACK || descriptor.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK);
+        return ClampsToBorder(descriptor) && IsOpaqueBlack(descriptor.borderColor);
+    }
+
+    std::optional<HostBorder> Sampler::HostBorderFor(const Context& context, std::uint32_t guestFormat) const {
+        if (!readsBorder) return std::nullopt;
+        return HostOrderBorder(context, borderColor, tableColor, guestFormat);
     }
 
     SamplerCache::SamplerCache(std::size_t capacity) : capacity(std::max<std::size_t>(capacity, 1)) {}
 
-    std::shared_ptr<Sampler> SamplerCache::Get(const Context& context, std::span<const std::uint32_t> words, bool compareEnable, bool unnormalizedProven, bool forceDegammaPaired, bool integerBorder, const std::optional<BorderComponentMapping>& borderMapping, const BorderColor* tableColor, bool scaledUnnormalized) {
+    std::shared_ptr<Sampler> SamplerCache::Get(const Context& context, std::span<const std::uint32_t> words, bool compareEnable, bool unnormalizedProven, bool forceDegammaPaired, bool integerBorder, const std::optional<BorderComponentMapping>& borderMapping, const BorderColor* tableColor, bool scaledUnnormalized, const std::optional<HostBorder>& hostBorder) {
         Require(words.size() == 4, "guest sampler descriptor must contain 4 dwords");
-        const auto color = tableColor != nullptr ? *tableColor : BorderColor{};
-        const std::array<std::uint32_t, 10> key{words[0], words[1], words[2], words[3], (compareEnable ? 1u : 0u) | (unnormalizedProven ? 2u : 0u) | (integerBorder ? 4u : 0u) | (tableColor != nullptr ? 8u : 0u) | (BorderMappingKey(borderMapping) << 4u), color[0], color[1], color[2], color[3], scaledUnnormalized ? 1u : 0u};
+        const auto color = hostBorder.has_value() ? hostBorder->color : tableColor != nullptr ? *tableColor : BorderColor{};
+        const std::array<std::uint32_t, 11> key{words[0], words[1], words[2], words[3], (compareEnable ? 1u : 0u) | (unnormalizedProven ? 2u : 0u) | (integerBorder ? 4u : 0u) | (tableColor != nullptr ? 8u : 0u) | (BorderMappingKey(borderMapping) << 4u), color[0], color[1], color[2], color[3], (scaledUnnormalized ? 1u : 0u) | (hostBorder.has_value() ? 2u : 0u), hostBorder.has_value() ? static_cast<std::uint32_t>(hostBorder->format) : 0u};
         std::lock_guard lock(mutex);
         ++clock;
         if (const auto found = entries.find(key); found != entries.end()) {
@@ -209,7 +264,7 @@ namespace AgcDriver::Graphics {
         ++misses;
         auto resource = DecodeSamplerResource(words, unnormalizedProven, forceDegammaPaired, integerBorder, tableColor, scaledUnnormalized);
         resource.compareEnable = compareEnable;
-        if (resource.borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT && context.customBorderColorSamplers != nullptr &&
+        if ((resource.borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT || hostBorder.has_value()) && context.customBorderColorSamplers != nullptr &&
             context.customBorderColorSamplers->load() >= context.maxCustomBorderColorSamplers) {
             auto oldest = entries.end();
             for (auto entry = entries.begin(); entry != entries.end(); ++entry) {
@@ -223,11 +278,11 @@ namespace AgcDriver::Graphics {
         }
         std::shared_ptr<Sampler> sampler;
         try {
-            sampler = std::make_shared<Sampler>(context, resource, borderMapping);
+            sampler = std::make_shared<Sampler>(context, resource, borderMapping, hostBorder);
         } catch (const SamplerCreationError&) {
             if (std::erase_if(entries, [](const auto& entry) { return entry.second.sampler.use_count() == 1; }) == 0u) throw;
         }
-        if (sampler == nullptr) sampler = std::make_shared<Sampler>(context, resource, borderMapping);
+        if (sampler == nullptr) sampler = std::make_shared<Sampler>(context, resource, borderMapping, hostBorder);
         // The cap keeps live samplers well below the device's limit (NVIDIA: ~4000); a set in flight
         // still holds the evicted sampler through its own shared_ptr.
         while (entries.size() >= capacity) {
@@ -301,22 +356,58 @@ namespace AgcDriver::Graphics {
         return key;
     }
 
+    std::optional<HostBorder> HostOrderBorder(const Context& context, VkBorderColor border, const BorderColor& tableColor, std::uint32_t guestFormat) {
+        if (!context.customBorderColor || context.customBorderColorSamplers == nullptr) return std::nullopt;
+        const auto guest = GuestBorder(border, tableColor);
+        auto host = guest;
+        if (const auto offsets = PackedIntegerOffsets(guestFormat); IsIntegerBorder(border) && !offsets.empty()) {
+            host[0] = 0u;
+            for (std::size_t component = 0; component < offsets.size(); ++component) host[0] |= guest[component] << offsets[component];
+        } else {
+            for (std::size_t component = guest.size(); component-- > 0u;) {
+                const auto channel = TextureComponentChannel(guestFormat, static_cast<VkComponentSwizzle>(VK_COMPONENT_SWIZZLE_R + component));
+                host[static_cast<std::size_t>(channel - VK_COMPONENT_SWIZZLE_R)] = guest[component];
+            }
+        }
+        if (guestFormat == static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format4_4_4_4UNorm) && (host != guest || border == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT)) {
+            for (auto& value : host) value = std::bit_cast<float>(value) > 0.0f ? std::bit_cast<std::uint32_t>(std::min(std::bit_cast<float>(value), 1.0f)) : 0u;
+            return HostBorder{host, ResolveTextureFormat(guestFormat)};
+        }
+        if (host == guest) return std::nullopt;
+        return HostBorder{host};
+    }
+
+    std::optional<HostBorder> CommonHostBorder(const Context& context, const Sampler& sampler, const std::optional<BorderComponentMapping>& mapping, std::span<const std::uint32_t> guestFormats) {
+        if (guestFormats.empty()) return std::nullopt;
+        const auto host = sampler.HostBorderFor(context, guestFormats.front());
+        for (const auto guestFormat : guestFormats.subspan(1)) {
+            if (sampler.HostBorderFor(context, guestFormat) != host) {
+                static std::once_flag once;
+                std::call_once(once, [] { APS5_LOG_CHARS_OUT("Sampler: a sampler with a border is paired with textures of different host channel orders, so it keeps the border of the common order"); });
+                return std::nullopt;
+            }
+        }
+        const bool swizzled = context.borderColorSwizzleFromImage || mapping.has_value();
+        if (!swizzled && !IsIntegerBorder(sampler.GuestBorderType())) return std::nullopt;
+        return host;
+    }
+
     std::optional<BorderComponentMapping> OpaqueBlackBorderMapping(const Context& context, std::span<const OpaqueBlackPairing> pairings) {
         if (context.borderColorSwizzleFromImage || pairings.empty()) return std::nullopt;
-        if (std::all_of(pairings.begin(), pairings.end(), [](const OpaqueBlackPairing& pairing) { return Compatible(std::nullopt, pairing); })) return std::nullopt;
+        if (std::all_of(pairings.begin(), pairings.end(), [&](const OpaqueBlackPairing& pairing) { return Compatible(context, std::nullopt, pairing); })) return std::nullopt;
         if (!context.borderColorSwizzle) {
             static std::once_flag once;
             std::call_once(once, [] { APS5_LOG_CHARS_OUT("Sampler: the device lacks VK_EXT_border_color_swizzle, so an opaque black border that a texture's swizzle moves keeps the host's unswizzled border"); });
             return std::nullopt;
         }
-        const BorderComponentMapping mapping = std::find_if(pairings.begin(), pairings.end(), [](const OpaqueBlackPairing& pairing) { return !Compatible(std::nullopt, pairing); })->view;
+        const BorderComponentMapping mapping = std::find_if(pairings.begin(), pairings.end(), [&](const OpaqueBlackPairing& pairing) { return !Compatible(context, std::nullopt, pairing); })->view;
         for (const auto& pairing : pairings) {
             if (!SameMapping(mapping, pairing.view)) {
                 static std::once_flag once;
                 std::call_once(once, [] { APS5_LOG_CHARS_OUT("Sampler: a sampler with an opaque black border is paired with textures of different swizzles, one of which moves the border, so it keeps the host's unswizzled border"); });
                 return std::nullopt;
             }
-            if (!SwizzlesLikeGuest(pairing)) {
+            if (!SwizzlesLikeGuest(context, pairing) || HostOpaqueBlack(context, pairing.guestFormat) != HostOpaqueBlack(context, pairings.front().guestFormat)) {
                 static std::once_flag once;
                 std::call_once(once, [] { APS5_LOG_CHARS_OUT("Sampler: a texture whose host channel order changes the swizzled opaque black border of its sampler keeps the host's unswizzled border"); });
                 return std::nullopt;
@@ -326,11 +417,13 @@ namespace AgcDriver::Graphics {
     }
 
     bool CheckOpaqueBlackPairing(const Context& context, const OpaqueBlackPairing& pairing, std::uint64_t samplerMask, std::span<const std::shared_ptr<Sampler>> samplers) {
-        if (context.borderColorSwizzleFromImage) return true;
         for (auto mask = samplerMask; mask != 0u; mask &= mask - 1u) {
             const auto element = static_cast<std::uint32_t>(std::countr_zero(mask));
             if (element >= samplers.size()) Require(false, "a sampled texture is paired with sampler element " + std::to_string(element) + ", which its shader does not bind");
-            if (samplers[element]->ReadsOpaqueBlackBorder() && !Compatible(samplers[element]->BorderMapping(), pairing)) {
+            const auto& sampler = *samplers[element];
+            const bool swizzled = context.borderColorSwizzleFromImage || Compatible(context, sampler.BorderMapping(), pairing);
+            const bool ordered = sampler.HostBorderFor(context, pairing.guestFormat) == sampler.AppliedHostBorder();
+            if (sampler.ReadsOpaqueBlackBorder() && !(swizzled && ordered)) {
                 static std::once_flag once;
                 std::call_once(once, [] { APS5_LOG_CHARS_OUT("Sampler: an image table texture whose swizzle disagrees with the opaque black border mapping of its sampler gets its sampler's border"); });
                 return false;

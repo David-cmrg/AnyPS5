@@ -792,6 +792,7 @@ private:
     // lock and the cache still holds it; null sends the element to cachedTexture.
     std::shared_ptr<Texture> fastTexture(ImageRecord& record);
     void resolveImageBinding(const ShaderRecompiler::DescriptorBinding& binding, Binding& item, std::span<const std::shared_ptr<Sampler>> shaderSamplers);
+    std::optional<HostBorder> hostBorder(std::size_t index) const;
     void applySamplerVariants();
     void forgetDeferredInputs();
     void release() noexcept;
@@ -996,7 +997,9 @@ private:
         bool mipmappedImage = false;
         std::optional<std::uint32_t> pinnedLod;
         std::vector<OpaqueBlackPairing> opaqueBlackPairings;
+        std::vector<std::uint32_t> borderFormats;
         std::optional<BorderComponentMapping> borderMapping;
+        std::optional<HostBorder> hostBorder;
         std::optional<BorderColor> tableColor;
     };
     std::vector<SamplerSource> samplerSources;

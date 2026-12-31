@@ -19,14 +19,22 @@ struct BorderComponentMapping {
     bool srgb = false;
 };
 
+struct HostBorder {
+    BorderColor color{};
+    VkFormat format = VK_FORMAT_UNDEFINED;
+
+    bool operator==(const HostBorder&) const = default;
+};
+
 struct OpaqueBlackPairing {
     BorderComponentMapping view;
     std::array<std::uint8_t, 4> dstSel{};
+    std::uint32_t guestFormat = 0;
 };
 
 class Sampler {
 public:
-    Sampler(const Context& context, const GuestSamplerResource& descriptor, const std::optional<BorderComponentMapping>& borderMapping = std::nullopt);
+    Sampler(const Context& context, const GuestSamplerResource& descriptor, const std::optional<BorderComponentMapping>& borderMapping = std::nullopt, const std::optional<HostBorder>& hostBorder = std::nullopt);
     ~Sampler();
     Sampler(const Sampler&) = delete;
     Sampler& operator=(const Sampler&) = delete;
@@ -35,8 +43,12 @@ public:
     bool DisablesDegamma() const;
     VkSampler Handle() const;
     bool RequiresFilterMinmax() const;
+    bool ReadsBorder() const;
     bool ReadsOpaqueBlackBorder() const;
     const std::optional<BorderComponentMapping>& BorderMapping() const { return borderMapping; }
+    const std::optional<HostBorder>& AppliedHostBorder() const { return hostBorder; }
+    VkBorderColor GuestBorderType() const { return borderColor; }
+    std::optional<HostBorder> HostBorderFor(const Context& context, std::uint32_t guestFormat) const;
     static void Validate(const Context& context, const GuestSamplerResource& descriptor);
     static bool ShaderAppliesLodBias(const GuestSamplerResource& descriptor);
     static bool ReadsOpaqueBlackBorder(const GuestSamplerResource& descriptor);
@@ -51,8 +63,11 @@ private:
     bool disablesDegamma = false;
     VkSampler sampler = VK_NULL_HANDLE;
     bool requiresFilterMinmax = false;
-    bool opaqueBlackBorder = false;
+    bool readsBorder = false;
+    VkBorderColor borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+    BorderColor tableColor{};
     std::optional<BorderComponentMapping> borderMapping;
+    std::optional<HostBorder> hostBorder;
     bool customBorder = false;
 };
 
@@ -67,7 +82,7 @@ public:
     explicit SamplerCache(std::size_t capacity = 1024);
     SamplerCache(const SamplerCache&) = delete;
     SamplerCache& operator=(const SamplerCache&) = delete;
-    std::shared_ptr<Sampler> Get(const Context& context, std::span<const std::uint32_t> words, bool compareEnable, bool unnormalizedProven = false, bool forceDegammaPaired = false, bool integerBorder = false, const std::optional<BorderComponentMapping>& borderMapping = std::nullopt, const BorderColor* tableColor = nullptr, bool scaledUnnormalized = false);
+    std::shared_ptr<Sampler> Get(const Context& context, std::span<const std::uint32_t> words, bool compareEnable, bool unnormalizedProven = false, bool forceDegammaPaired = false, bool integerBorder = false, const std::optional<BorderComponentMapping>& borderMapping = std::nullopt, const BorderColor* tableColor = nullptr, bool scaledUnnormalized = false, const std::optional<HostBorder>& hostBorder = std::nullopt);
     // APS5_PROFILE_DRAW counters: lookups served by an existing sampler, and samplers created.
     std::uint64_t Hits() const { return hits; }
     std::uint64_t Misses() const { return misses; }
@@ -78,7 +93,7 @@ private:
         std::uint64_t lastUse;
     };
     AgcDriver::Mutex mutex;
-    std::map<std::array<std::uint32_t, 10>, Entry> entries;
+    std::map<std::array<std::uint32_t, 11>, Entry> entries;
     std::uint64_t clock = 0;
     std::size_t capacity;
     std::uint64_t hits = 0;
@@ -90,6 +105,8 @@ bool ForcesDegammaOn(std::uint32_t guestFormat, std::uint64_t samplerMask, std::
 bool DisablesDegammaOn(std::uint32_t guestFormat, std::uint64_t samplerMask, std::span<const std::shared_ptr<Sampler>> samplers);
 void RequireBorderSwizzle(std::uint32_t bcSwizzle, std::uint64_t samplerMask, std::span<const std::shared_ptr<Sampler>> samplers);
 std::uint32_t BorderMappingKey(const std::optional<BorderComponentMapping>& mapping);
+std::optional<HostBorder> HostOrderBorder(const Context& context, VkBorderColor border, const BorderColor& tableColor, std::uint32_t guestFormat);
+std::optional<HostBorder> CommonHostBorder(const Context& context, const Sampler& sampler, const std::optional<BorderComponentMapping>& mapping, std::span<const std::uint32_t> guestFormats);
 std::optional<BorderComponentMapping> OpaqueBlackBorderMapping(const Context& context, std::span<const OpaqueBlackPairing> pairings);
 bool CheckOpaqueBlackPairing(const Context& context, const OpaqueBlackPairing& pairing, std::uint64_t samplerMask, std::span<const std::shared_ptr<Sampler>> samplers);
 void RequireDisablesDegammaOn(std::uint32_t guestFormat, std::uint64_t samplerMask, std::span<const std::shared_ptr<Sampler>> samplers);
