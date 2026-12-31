@@ -798,6 +798,23 @@ static void CheckLaneSpilledTableCall() {
     }
 }
 
+static void CheckRegionExit() {
+    const auto cfg = Build({Call(0u, 8u, 1u), Sopp(4u, 1u), Sopp(8u, 5u, 2u), Sop1(12u, 0u, 0x20u, 8u), Sopp(16u, 1u), Sopp(20u, 1u)});
+    const auto& leaving = cfg.FindBlockByProgramCounter(8u);
+    Require(leaving.terminator.kind == TerminatorKind::ConditionalBranch);
+    Require(leaving.terminator.trueBlock == cfg.FindBlockByProgramCounter(20u).id && leaving.terminator.falseBlock == cfg.FindBlockByProgramCounter(12u).id);
+    Require(cfg.FindBlockByProgramCounter(12u).successors == std::vector<std::uint32_t>{cfg.FindBlockByProgramCounter(4u).id});
+    ExpectThrow("escapes the constant-offset call/return model", [] {
+        Build({Call(0u, 8u, 1u), Sopp(4u, 1u), Sopp(8u, 5u, 2u), Sop1(12u, 0u, 0x20u, 8u), Sopp(16u, 1u), Sop1(20u, 10u, 3u, 8u), Sopp(24u, 1u)});
+    });
+    ExpectThrow("dynamic s_setpc_b64", [] {
+        Build({Call(0u, 8u, 1u), Sopp(4u, 1u), Sopp(8u, 5u, 2u), Sop1(12u, 0u, 0x20u, 8u), Sopp(16u, 1u), Sop1(20u, 0u, 0x20u, 10u)});
+    });
+    ExpectThrow("control flow enters the call region", [] {
+        Build({Call(0u, 8u, 1u), Sopp(4u, 1u), Sopp(8u, 5u, 2u), Sop1(12u, 0u, 0x20u, 8u), Sopp(16u, 1u), Sopp(20u, 2u, 0xfffdu)});
+    });
+}
+
 static void CheckRejections() {
     ExpectThrow("invalid instruction boundary", [] {
         Build({Call(0u, 8u, 16u), Sopp(4u, 1u)});
@@ -836,9 +853,6 @@ static void CheckRejections() {
     });
     ExpectThrow("control flow enters the call region", [] {
         Build({Call(0u, 8u, 2u), Sopp(4u, 2u, 1u), Sopp(8u, 1u), Sopp(12u, 0u), Sop1(16u, 0u, 0x20u, 8u)});
-    });
-    ExpectThrow("control flow leaves the call region", [] {
-        Build({Call(0u, 8u, 1u), Sopp(4u, 1u), Sopp(8u, 2u, 2u), Sop1(12u, 0u, 0x20u, 8u), Sopp(16u, 1u), Sopp(20u, 1u)});
     });
 }
 
@@ -915,6 +929,7 @@ int main(int argc, char** argv) {
             CheckLink();
             CheckCallAfterEnd();
             CheckRejections();
+            CheckRegionExit();
             CheckUserDataCalls();
             CheckTableCalls();
             CheckTableCalleeProgramCounter();

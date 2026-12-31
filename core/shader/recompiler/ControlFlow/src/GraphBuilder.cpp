@@ -1021,13 +1021,6 @@ std::vector<SwappcCall> analyzeSwappcCalls(const RdnaProgram& program, const Swa
                         toHexString(program.instructions[call.callIndex].programCounter) + ": control flow enters the call region from program counter " +
                         toHexString(program.instructions[transfer.index].programCounter));
                 }
-                const SwappcCall* called = findCallAt(calls, transfer.index);
-                const bool comesBack = called != nullptr && !called->fetch;
-                if (sourceInside && !targetInside && transfer.index != call.returnIndex && !comesBack) {
-                    throw std::invalid_argument("unclosable scalar call/return pairing at program counter " +
-                        toHexString(program.instructions[call.callIndex].programCounter) + ": control flow leaves the call region at program counter " +
-                        toHexString(program.instructions[transfer.index].programCounter));
-                }
             }
         }
     }
