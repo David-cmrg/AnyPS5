@@ -296,6 +296,7 @@ void StoreAfterHeldRead(std::uint8_t* block) {
     const auto stored = StorageTexture::OccasionalLabelStores();
     const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(texels));
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> image{{{address, address + bytes}}};
+    AgcDriverWaitIdle_nid_postfix();
     std::binary_semaphore release{0};
     DrawPipeline::Queue0().Enqueue([&] { release.acquire(); }, {}, 0, {}, {{address, address + bytes}});
     AgcDriver::Submit(&packet, ComputeQueue);
