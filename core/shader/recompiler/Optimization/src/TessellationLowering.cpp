@@ -345,6 +345,10 @@ bool IsTrue(const IrValue* value) {
     return value != nullptr && value->HasImmediate() && value->Type() == IrType::Bool && value->ImmediateBool();
 }
 
+bool IsFalse(const IrValue* value) {
+    return value != nullptr && value->HasImmediate() && value->Type() == IrType::Bool && !value->ImmediateBool();
+}
+
 using LaneWords = std::pair<IrValue*, IrValue*>;
 
 IrValue* BallotPredicate(IrValue* word, std::uint32_t half) {
@@ -374,24 +378,21 @@ std::optional<LaneWords> LaneBitWords(IrValue* value, std::uint32_t waveSize) {
     return LaneWords{word->Argument(1)->Resolve(), word->Argument(2)->Resolve()};
 }
 
-IrValue* AnyLaneBallot(IrValue* value, std::uint32_t waveSize) {
-    if (value->Opcode() != IrOpcode::INotEqual32) return nullptr;
-    IrValue* words = VariableOperand(value, 0u);
-    if (words == nullptr) return nullptr;
-    if (waveSize != 64u) {
-        IrValue* ballot = words->Opcode() == IrOpcode::CompositeExtractU32x4 && IsImmediate(words->Argument(1), 0u) ? words->Argument(0)->Resolve() : nullptr;
-        return ballot != nullptr && ballot->Opcode() == IrOpcode::Ballot ? ballot : nullptr;
+IrValue* TestedNonzero(IrValue* value) {
+    return value->Opcode() == IrOpcode::INotEqual32 ? VariableOperand(value, 0u) : nullptr;
+}
+
+std::optional<LaneWords> AnyLaneWords(IrValue* value, std::uint32_t waveSize) {
+    if (waveSize == 64u && value->Opcode() == IrOpcode::LogicalOr) {
+        IrValue* low = TestedNonzero(value->Argument(0)->Resolve());
+        IrValue* high = TestedNonzero(value->Argument(1)->Resolve());
+        return low != nullptr && high != nullptr ? std::optional{LaneWords{low, high}} : std::nullopt;
     }
-    if (words->Opcode() != IrOpcode::BitwiseOr32) return nullptr;
-    IrValue* lhs = words->Argument(0)->Resolve();
-    IrValue* rhs = words->Argument(1)->Resolve();
-    for (const auto& [low, high] : {std::pair{lhs, rhs}, std::pair{rhs, lhs}}) {
-        if (low->Opcode() != IrOpcode::CompositeExtractU32x4 || high->Opcode() != IrOpcode::CompositeExtractU32x4) continue;
-        IrValue* ballot = low->Argument(0)->Resolve();
-        if (ballot->Opcode() != IrOpcode::Ballot || high->Argument(0)->Resolve() != ballot) continue;
-        if (IsImmediate(low->Argument(1), 0u) && IsImmediate(high->Argument(1), 1u)) return ballot;
-    }
-    return nullptr;
+    IrValue* words = TestedNonzero(value);
+    if (words == nullptr) return std::nullopt;
+    if (waveSize != 64u) return LaneWords{words, nullptr};
+    if (words->Opcode() != IrOpcode::BitwiseOr32) return std::nullopt;
+    return LaneWords{words->Argument(0)->Resolve(), words->Argument(1)->Resolve()};
 }
 
 class LaneBits {
@@ -410,6 +411,12 @@ public:
 private:
     static LaneWords argument(const LaneWords& words, std::size_t index) {
         return {words.first->Argument(index)->Resolve(), words.second == nullptr ? nullptr : words.second->Argument(index)->Resolve()};
+    }
+
+    static std::optional<LaneWords> chosen(const LaneWords& words) {
+        const IrValue* condition = words.first->Argument(0)->Resolve();
+        if (!condition->HasImmediate() || condition->Type() != IrType::Bool) return std::nullopt;
+        return argument(words, condition->ImmediateBool() ? 1u : 2u);
     }
 
     bool matches(const LaneWords& words) {
@@ -440,7 +447,8 @@ private:
         case IrOpcode::BitwiseNot32:
             return matches(argument(words, 0));
         case IrOpcode::SelectU32:
-            if (high != nullptr && high->Argument(0)->Resolve() != low->Argument(0)->Resolve()) return false;
+            if (high != nullptr && !SamePredicate(high->Argument(0)->Resolve(), low->Argument(0)->Resolve())) return false;
+            if (const auto arm = chosen(words)) return matches(*arm);
             return matches(argument(words, 1)) && matches(argument(words, 2));
         case IrOpcode::Phi:
             if (low->ArgumentCount() == 0 || low->ArgumentCount() != low->PhiBlockCount()) return false;
@@ -493,18 +501,25 @@ private:
             const auto opcode = low->Opcode() == IrOpcode::BitwiseAnd32 ? IrOpcode::LogicalAnd : low->Opcode() == IrOpcode::BitwiseOr32 ? IrOpcode::LogicalOr : IrOpcode::LogicalXor;
             IrValue& lhs = build(argument(words, 0));
             IrValue& rhs = build(argument(words, 1));
+            if (IrValue** found = built.Find(words); found != nullptr) return **found;
             result = &combine(low, opcode, lhs, rhs);
             break;
         }
         case IrOpcode::BitwiseNot32: {
             IrValue& operand = build(argument(words, 0));
+            if (IrValue** found = built.Find(words); found != nullptr) return **found;
             result = operand.HasImmediate() ? &boolean(!operand.ImmediateBool()) : &emit(low, IrOpcode::LogicalNot, {&operand});
             break;
         }
         case IrOpcode::SelectU32: {
-            IrValue& chosen = build(argument(words, 1));
+            if (const auto arm = chosen(words)) {
+                result = &build(*arm);
+                break;
+            }
+            IrValue& set = build(argument(words, 1));
             IrValue& other = build(argument(words, 2));
-            result = &emit(low, IrOpcode::SelectU1, {low->Argument(0)->Resolve(), &chosen, &other});
+            if (IrValue** found = built.Find(words); found != nullptr) return **found;
+            result = &emit(low, IrOpcode::SelectU1, {low->Argument(0)->Resolve(), &set, &other});
             break;
         }
         default: {
@@ -538,28 +553,93 @@ bool SameCondition(IrValue* rawLeft, IrValue* rawRight, std::uint32_t depth = 0)
     case IrOpcode::LogicalAnd:
     case IrOpcode::LogicalOr:
         return (same(0, 0) && same(1, 1)) || (same(0, 1) && same(1, 0));
+    case IrOpcode::Phi:
+        if (left->Parent() != right->Parent() || left->ArgumentCount() == 0u || left->ArgumentCount() != right->ArgumentCount() || left->PhiBlockCount() != left->ArgumentCount() || right->PhiBlockCount() != right->ArgumentCount()) return false;
+        for (std::size_t index = 0; index < left->ArgumentCount(); ++index) {
+            const IrValue* from = left->Argument(index)->Resolve();
+            const IrValue* to = right->Argument(index)->Resolve();
+            if (left->PhiBlock(index) != right->PhiBlock(index) || (from != to && !SamePredicate(from, to))) return false;
+        }
+        return true;
     default:
         return false;
     }
 }
 
-bool Implies(IrValue* rawPredicate, IrValue* rawCondition) {
-    IrValue* predicate = rawPredicate->Resolve();
-    IrValue* condition = rawCondition->Resolve();
-    if (SameCondition(predicate, condition)) return true;
-    if (IsTrue(condition)) return true;
-    if (condition->Opcode() == IrOpcode::LogicalAnd && Implies(predicate, condition->Argument(0)) && Implies(predicate, condition->Argument(1))) return true;
-    return predicate->Opcode() == IrOpcode::LogicalAnd && (Implies(predicate->Argument(0), condition) || Implies(predicate->Argument(1), condition));
-}
+class PredicateProof {
+public:
+    explicit PredicateProof(const IrProgram& program) : program(program) {}
 
-bool ImpliesNot(IrValue* rawPredicate, IrValue* rawCondition) {
-    IrValue* predicate = rawPredicate->Resolve();
-    IrValue* condition = rawCondition->Resolve();
-    if (condition->HasImmediate() && condition->Type() == IrType::Bool && !condition->ImmediateBool()) return true;
-    if (condition->Opcode() == IrOpcode::LogicalNot && Implies(predicate, condition->Argument(0))) return true;
-    if (predicate->Opcode() == IrOpcode::LogicalNot && Implies(condition, predicate->Argument(0))) return true;
-    return predicate->Opcode() == IrOpcode::LogicalAnd && (ImpliesNot(predicate->Argument(0), condition) || ImpliesNot(predicate->Argument(1), condition));
-}
+    bool Implies(IrValue* predicate, IrValue* condition) {
+        remaining = PhiLimit;
+        return implies(predicate, condition);
+    }
+
+    bool ImpliesNot(IrValue* rawPredicate, IrValue* rawCondition) {
+        IrValue* predicate = rawPredicate->Resolve();
+        IrValue* condition = rawCondition->Resolve();
+        if (IsFalse(condition)) return true;
+        if (condition->Opcode() == IrOpcode::LogicalNot && Implies(predicate, condition->Argument(0))) return true;
+        if (predicate->Opcode() == IrOpcode::LogicalNot && Implies(condition, predicate->Argument(0))) return true;
+        return predicate->Opcode() == IrOpcode::LogicalAnd && (ImpliesNot(predicate->Argument(0), condition) || ImpliesNot(predicate->Argument(1), condition));
+    }
+
+    static bool ImpliesEqual(IrValue* rawPredicate, IrValue* left, IrValue* right) {
+        IrValue* predicate = rawPredicate->Resolve();
+        if (predicate->Opcode() == IrOpcode::LogicalAnd) return ImpliesEqual(predicate->Argument(0), left, right) || ImpliesEqual(predicate->Argument(1), left, right);
+        if (predicate->Opcode() != IrOpcode::IEqual32) return false;
+        const IrValue* first = predicate->Argument(0)->Resolve();
+        const IrValue* second = predicate->Argument(1)->Resolve();
+        return (first == left->Resolve() && second == right->Resolve()) || (first == right->Resolve() && second == left->Resolve());
+    }
+
+private:
+    static constexpr std::uint32_t PhiLimit = 64u;
+
+    bool implies(IrValue* rawPredicate, IrValue* rawCondition) {
+        IrValue* predicate = rawPredicate->Resolve();
+        IrValue* condition = rawCondition->Resolve();
+        if (SameCondition(predicate, condition)) return true;
+        if (IsTrue(condition) || IsFalse(predicate)) return true;
+        if (condition->Opcode() == IrOpcode::LogicalAnd && implies(predicate, condition->Argument(0)) && implies(predicate, condition->Argument(1))) return true;
+        if (predicate->IsPhi()) return everyOperandImplies(predicate, condition);
+        if (predicate->Opcode() != IrOpcode::LogicalAnd && predicate->Opcode() != IrOpcode::LogicalXor) return false;
+        IrValue* left = predicate->Argument(0);
+        IrValue* right = predicate->Argument(1);
+        if (predicate->Opcode() == IrOpcode::LogicalAnd) return implies(left, condition) || implies(right, condition);
+        return (implies(right, left) && implies(left, condition)) || (implies(left, right) && implies(right, condition));
+    }
+
+    bool everyOperandImplies(IrValue* phi, IrValue* condition) {
+        const std::pair<const IrValue*, const IrValue*> claim{phi, condition};
+        if (std::find(assumed.begin(), assumed.end(), claim) != assumed.end()) return true;
+        if (remaining == 0u || phi->ArgumentCount() == 0u || !runsBefore(condition->Parent(), phi->Parent())) return false;
+        --remaining;
+        assumed.push_back(claim);
+        bool result = true;
+        for (std::size_t index = 0; result && index < phi->ArgumentCount(); ++index) result = implies(phi->Argument(index), condition);
+        assumed.pop_back();
+        return result;
+    }
+
+    bool runsBefore(const IrBlock* first, const IrBlock* block) const {
+        if (first == nullptr || block == nullptr || first == block) return false;
+        FlatPtrSet reached;
+        std::vector<const IrBlock*> pending{block};
+        while (!pending.empty()) {
+            const IrBlock* current = pending.back();
+            pending.pop_back();
+            if (current == first || !reached.Insert(current)) continue;
+            if (current == program.BlockOrder().front()) return false;
+            pending.insert(pending.end(), current->Predecessors().begin(), current->Predecessors().end());
+        }
+        return true;
+    }
+
+    const IrProgram& program;
+    std::vector<std::pair<const IrValue*, const IrValue*>> assumed;
+    std::uint32_t remaining = 0u;
+};
 
 bool CarriesRelativeBits(IrOpcode opcode) {
     switch (opcode) {
@@ -632,7 +712,7 @@ bool IsRelativeSelect(IrOpcode opcode) {
 
 class AddressEvaluator {
 public:
-    AddressEvaluator(std::uint32_t vertexCount, std::int64_t relativeCount, bool laneVertex = false) : vertexCount(vertexCount), relativeCount(relativeCount), laneVertex(laneVertex) {}
+    AddressEvaluator(PredicateProof& predicates, std::uint32_t vertexCount, std::int64_t relativeCount, bool laneVertex = false) : predicates(predicates), vertexCount(vertexCount), relativeCount(relativeCount), laneVertex(laneVertex) {}
 
     std::optional<Affine> Evaluate(IrValue* value, IrValue* predicate, bool allowDynamic = false) {
         strictMemo.Clear();
@@ -774,7 +854,7 @@ private:
                     continue;
                 }
             }
-            if (active != nullptr && value->Opcode() == IrOpcode::SelectU32 && Implies(active, value->Argument(0))) {
+            if (active != nullptr && value->Opcode() == IrOpcode::SelectU32 && predicates.Implies(active, value->Argument(0))) {
                 indepPending.push_back(value->Argument(1)->Resolve());
                 continue;
             }
@@ -908,8 +988,8 @@ private:
             return Highest(*field) < sign ? field : std::nullopt;
         }
         case IrOpcode::SelectU32: {
-            if (active != nullptr && Implies(active, value->Argument(0))) return argument(1);
-            if (active != nullptr && ImpliesNot(active, value->Argument(0))) return argument(2);
+            if (active != nullptr && predicates.Implies(active, value->Argument(0))) return argument(1);
+            if (active != nullptr && predicates.ImpliesNot(active, value->Argument(0))) return argument(2);
             if (neverTrue(value->Argument(0))) return argument(2);
             const auto lhs = argument(1);
             const auto rhs = argument(2);
@@ -917,6 +997,8 @@ private:
             if (Same(*lhs, *rhs)) return lhs;
             return dynamic ? CommonMultiple(*lhs, *rhs) : std::nullopt;
         }
+        case IrOpcode::ReadFirstLane:
+            return active != nullptr && PredicateProof::ImpliesEqual(active, value, value->Argument(0)) ? argument(0) : std::nullopt;
         default:
             break;
         }
@@ -931,6 +1013,7 @@ private:
         return result && (dynamic || !result->dynamic) ? result : std::nullopt;
     }
 
+    PredicateProof& predicates;
     std::uint32_t vertexCount;
     std::int64_t relativeCount;
     bool laneVertex;
@@ -1100,7 +1183,7 @@ public:
     Lowering(IrProgram& program, const ShaderTessellationInputInfo& tessellation, const TessellationTargetLimits* limits)
         : program(program), tessellation(tessellation), limits(limits), stage(program.Resources().stage), merged(stage == IrShaderStage::TessellationControl && tessellation.mergedHull),
           capture(stage == IrShaderStage::TessellationEvaluation && tessellation.geometryItemDwords != 0u),
-          evaluator(stage == IrShaderStage::TessellationControl ? tessellation.outputControlPoints : capture ? 1u : 0u, stage == IrShaderStage::Local ? LocalVertexIndexCount : static_cast<std::int64_t>(tessellation.patchesPerGroup), capture), localStride(program.Metadata().tessellationLocalStride) {}
+          predicates(program), evaluator(predicates, stage == IrShaderStage::TessellationControl ? tessellation.outputControlPoints : capture ? 1u : 0u, stage == IrShaderStage::Local ? LocalVertexIndexCount : static_cast<std::int64_t>(tessellation.patchesPerGroup), capture), localStride(program.Metadata().tessellationLocalStride) {}
 
     void Run() {
         if (merged) {
@@ -1110,7 +1193,6 @@ public:
         }
         if (stage == IrShaderStage::TessellationControl || capture) lowerOwnLaneBits();
         if (stage == IrShaderStage::TessellationControl) lowerQuadOwnLaneBits();
-        if (stage == IrShaderStage::TessellationControl) lowerWaterfallTests();
         collect();
         derive();
         orderControlOutputReads();
@@ -1185,40 +1267,40 @@ private:
 
     void lowerOwnLaneBits() {
         LaneBits laneBits(program);
+        std::vector<std::pair<IrValue*, IrValue*>> anyLane;
         for (IrBlock* block : program.BlockOrder()) {
             for (IrValue* inst : block->Instructions()) {
-                const auto words = LaneBitWords(inst, program.WaveSize());
-                if (!words) continue;
-                if (IrValue* bit = laneBits.Of(*words)) {
-                    inst->ReplaceUsesWith(bit, true);
+                if (const auto words = LaneBitWords(inst, program.WaveSize())) {
+                    if (IrValue* bit = laneBits.Of(*words)) inst->ReplaceUsesWith(bit, true);
+                    continue;
                 }
+                if (stage != IrShaderStage::TessellationControl) continue;
+                const auto words = AnyLaneWords(inst, program.WaveSize());
+                if (!words) continue;
+                IrValue* bit = laneBits.Of(*words);
+                if (bit == nullptr && words->second != nullptr) bit = laneBits.Of({words->second, words->first});
+                if (bit != nullptr) anyLane.emplace_back(inst, bit);
             }
         }
+        lowerWaterfallTests(anyLane);
         ResolveControlFlowIdentities(program);
         constexpr DeadCodeEliminator identities;
         identities.RemoveIdentities(program);
     }
 
-    void lowerWaterfallTests() {
-        std::vector<IrValue*> phiArgs;
-        std::vector<std::pair<IrValue*, IrValue*>> candidates;
+    void lowerWaterfallTests(const std::vector<std::pair<IrValue*, IrValue*>>& candidates) {
+        if (candidates.empty()) return;
+        FlatPtrSet carried;
         for (IrBlock* block : program.BlockOrder()) {
             for (IrValue* inst : block->Instructions()) {
-                if (inst->IsPhi() && inst->Type() == IrType::Bool) {
-                    for (IrValue* argument : inst->Arguments()) {
-                        if (argument != nullptr) phiArgs.push_back(argument->Resolve());
-                    }
-                    continue;
-                }
-                if (IrValue* ballot = AnyLaneBallot(inst, program.WaveSize()); ballot != nullptr) {
-                    candidates.emplace_back(inst, ballot->Argument(0)->Resolve());
+                if (!inst->IsPhi() || inst->Type() != IrType::Bool) continue;
+                for (IrValue* argument : inst->Arguments()) {
+                    if (argument != nullptr) carried.Insert(argument->Resolve());
                 }
             }
         }
-        if (candidates.empty()) return;
-        FlatPtrSet carried;
-        for (IrValue* arg : phiArgs) carried.Insert(arg);
-        for (const auto& [inst, predicate] : candidates) {
+        for (const auto& [inst, bit] : candidates) {
+            IrValue* predicate = bit->Resolve();
             if (!carried.Contains(predicate)) continue;
             const auto uses = inst->Uses();
             if (!std::all_of(uses.begin(), uses.end(), [](const IrValue* user) { return user->Opcode() == IrOpcode::Reference; })) continue;
@@ -1500,8 +1582,8 @@ private:
             if (const auto form = evaluator.Evaluate(value, predicate)) return form->relative != 0;
             if (IsRelativeSelect(value->Opcode()) && predicate != nullptr) {
                 IrValue* condition = value->Argument(0);
-                if (Implies(predicate, condition)) return dependsOnRelative(value->Argument(1), predicate);
-                if (ImpliesNot(predicate, condition)) return dependsOnRelative(value->Argument(2), predicate);
+                if (predicates.Implies(predicate, condition)) return dependsOnRelative(value->Argument(1), predicate);
+                if (predicates.ImpliesNot(predicate, condition)) return dependsOnRelative(value->Argument(2), predicate);
             }
             for (IrValue* argument : value->Arguments()) {
                 if (dependsOnRelative(argument, predicate)) return true;
@@ -1961,11 +2043,11 @@ private:
         static_cast<void>(place(IrOpcode::SetTessellationAttribute, IrType::Void, {&constant(static_cast<std::uint32_t>(TessellationAttribute::InstanceOutput)), &constant(0u), &instance, &truth}));
     }
 
-    static IrValue* activeValue(IrValue* raw, IrValue* predicate) {
+    IrValue* activeValue(IrValue* raw, IrValue* predicate) {
         IrValue* value = raw->Resolve();
         for (std::uint32_t depth = 0; depth < 16u && value->Opcode() == IrOpcode::SelectU32; ++depth) {
-            if (Implies(predicate, value->Argument(0))) value = value->Argument(1)->Resolve();
-            else if (ImpliesNot(predicate, value->Argument(0))) value = value->Argument(2)->Resolve();
+            if (predicates.Implies(predicate, value->Argument(0))) value = value->Argument(1)->Resolve();
+            else if (predicates.ImpliesNot(predicate, value->Argument(0))) value = value->Argument(2)->Resolve();
             else break;
         }
         return value;
@@ -2092,6 +2174,7 @@ private:
     IrShaderStage stage;
     bool merged;
     bool capture;
+    PredicateProof predicates;
     AddressEvaluator evaluator;
     std::vector<Access> accesses;
     enum class Dependence : std::uint8_t { Visiting, No, Yes };

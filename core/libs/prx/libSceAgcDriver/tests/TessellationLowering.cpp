@@ -595,10 +595,12 @@ struct QuadWalk {
     }
 };
 
-Outcome LowerWaterfall(bool carried) {
+enum class Waterfall { Ballot, Words, SwappedWords, Halves, LowHalfTwice };
+
+Outcome LowerWaterfall(bool carried, Waterfall shape = Waterfall::Ballot, std::uint32_t waveSize = 64u) {
     IrProgram program;
     IrBuilder b{program};
-    program.SetWaveSize(64);
+    program.SetWaveSize(waveSize);
     program.Resources().stage = IrShaderStage::TessellationControl;
     program.Resources().memoryInfo.push_back(MemoryInfo{.kind = ResourceKind::Lds});
     const auto block = [&]() -> IrBlock& {
@@ -627,10 +629,31 @@ Outcome LowerWaterfall(bool carried) {
     IrValue& pick = op(IrOpcode::ReadFirstLane, IrType::U32, {&key, &active});
     IrValue& match = op(IrOpcode::LogicalAnd, IrType::Bool, {&active, &op(IrOpcode::IEqual32, IrType::Bool, {&pick, &key})});
     static_cast<void>(op(IrOpcode::ReferenceU32, IrType::Void, {&op(IrOpcode::SelectU32, IrType::U32, {&match, &pick, &u(0u)})}));
-    IrValue& remaining = op(IrOpcode::LogicalAnd, IrType::Bool, {&active, &op(IrOpcode::LogicalNot, IrType::Bool, {&match})});
-    IrValue& ballot = op(IrOpcode::Ballot, IrType::U32x4, {&remaining});
-    IrValue& words = b.BitwiseOr(op(IrOpcode::CompositeExtractU32x4, IrType::U32, {&ballot, &u(0u)}), op(IrOpcode::CompositeExtractU32x4, IrType::U32, {&ballot, &u(1u)}));
-    IrValue& any = op(IrOpcode::INotEqual32, IrType::Bool, {&words, &u(0u)});
+    const auto half = [&](IrValue& ballot, std::uint32_t index) -> IrValue& { return op(IrOpcode::CompositeExtractU32x4, IrType::U32, {&ballot, &u(index)}); };
+    const auto nonzero = [&](IrValue& word) -> IrValue& { return op(IrOpcode::INotEqual32, IrType::Bool, {&word, &u(0u)}); };
+    const auto remainingLanes = [&]() -> std::pair<IrValue*, IrValue*> {
+        if (shape == Waterfall::Ballot) {
+            IrValue& left = op(IrOpcode::LogicalAnd, IrType::Bool, {&active, &op(IrOpcode::LogicalNot, IrType::Bool, {&match})});
+            IrValue& ballot = op(IrOpcode::Ballot, IrType::U32x4, {&left});
+            IrValue& low = half(ballot, 0u);
+            return {&left, waveSize == 64u ? &nonzero(b.BitwiseOr(low, half(ballot, 1u))) : &nonzero(low)};
+        }
+        IrValue& entered = op(IrOpcode::Ballot, IrType::U32x4, {&active});
+        IrValue& matched = op(IrOpcode::Ballot, IrType::U32x4, {&match});
+        IrValue& low = op(IrOpcode::BitwiseXor32, IrType::U32, {&half(entered, 0u), &half(matched, 0u)});
+        IrValue& high = op(IrOpcode::BitwiseXor32, IrType::U32, {&half(entered, 1u), &half(matched, 1u)});
+        const bool wide = waveSize == 64u;
+        IrValue& word = wide ? op(IrOpcode::SelectU32, IrType::U32, {&op(IrOpcode::ULessThan32, IrType::Bool, {&lane, &u(32u)}), &low, &high}) : low;
+        IrValue& bit = b.BitwiseAnd(op(IrOpcode::ShiftRightLogical32, IrType::U32, {&word, &b.BitwiseAnd(lane, u(31u))}), u(1u));
+        IrValue& left = nonzero(bit);
+        if (!wide) return {&left, &nonzero(low)};
+        if (shape == Waterfall::Words) return {&left, &nonzero(b.BitwiseOr(low, high))};
+        if (shape == Waterfall::SwappedWords) return {&left, &nonzero(b.BitwiseOr(high, low))};
+        return {&left, &op(IrOpcode::LogicalOr, IrType::Bool, {&nonzero(low), &nonzero(shape == Waterfall::Halves ? high : op(IrOpcode::BitwiseXor32, IrType::U32, {&half(matched, 0u), &half(entered, 0u)}))})};
+    };
+    const auto lanes = remainingLanes();
+    IrValue& remaining = *lanes.first;
+    IrValue& any = *lanes.second;
     static_cast<void>(op(IrOpcode::Reference, IrType::Void, {&any}));
     auto& info = program.Metadata().blockInfo[1];
     info.terminator.kind = TerminatorKind::ConditionalBranch;
@@ -886,7 +909,26 @@ int main() {
         return outcome.lowered;
     });
 
+    passed &= run("a waterfall loop's zero test of its combined remaining lanes lowers to the lane's own bit", [] {
+        bool lowered = true;
+        for (const auto& [shape, waveSize] : {std::pair{Waterfall::Ballot, 32u}, std::pair{Waterfall::Words, 32u}, std::pair{Waterfall::Words, 64u}, std::pair{Waterfall::SwappedWords, 64u}, std::pair{Waterfall::Halves, 64u}}) {
+            const auto outcome = LowerWaterfall(true, shape, waveSize);
+            if (!outcome.lowered) std::fprintf(stderr, "shape %d wave%u: lowering failed: %s\n", static_cast<int>(shape), waveSize, outcome.reason.c_str());
+            lowered &= outcome.lowered;
+        }
+        return lowered;
+    });
+
+    passed &= run("a zero test of one half of a wave64 loop's remaining lanes stays refused", [] {
+        const auto outcome = LowerWaterfall(true, Waterfall::LowHalfTwice);
+        return !outcome.lowered && outcome.reason.find("lane mask other than its own lane's bit") != std::string::npos;
+    });
+
     passed &= run("an any-lane test whose lanes the loop does not carry stays refused", [] {
+        for (const auto shape : {Waterfall::Words, Waterfall::Halves}) {
+            const auto combined = LowerWaterfall(false, shape);
+            if (combined.lowered || combined.reason.find("lane mask other than its own lane's bit") == std::string::npos) return false;
+        }
         const auto outcome = LowerWaterfall(false);
         return !outcome.lowered && outcome.reason.find("lane mask other than its own lane's bit") != std::string::npos;
     });

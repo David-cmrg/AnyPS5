@@ -385,6 +385,50 @@ alignas(256) constexpr std::array<std::uint32_t, 87> MergedHullCode{
     0x4a162481, 0x16161690, 0x4c1616ff, 0x00008000, 0xe0741000, 0x0202070b, 0xbf810000,
 };
 
+template <std::size_t Count>
+constexpr auto WithControlPointRead(const std::array<std::uint32_t, Count>& read) {
+    std::array<std::uint32_t, MergedHullCode.size() - 2u + Count> code{};
+    std::size_t at = 0;
+    for (std::size_t index = 0; index < MergedHullCode.size(); ++index) {
+        if (MergedHullCode[index] != 0xdbfc0000u) {
+            code[at++] = MergedHullCode[index];
+            continue;
+        }
+        ++index;
+        for (const auto word : read) code[at++] = word;
+    }
+    return code;
+}
+
+alignas(256) constexpr auto MergedHullWaterfallAddress = WithControlPointRead(std::to_array<std::uint32_t>({
+    0xbe96047e, 0xbe98047e, 0x7e200514, 0xd4d2007e, 0x00022810, 0xbefc0310, 0x7e3a0210, 0x163a3aa0,
+    0xd543001d, 0x047624ff, 0x00000060, 0xdbfc0000, 0x0200001d, 0x89987e18, 0xbefe0418, 0xbf85fff2,
+    0xbefe0416,
+}));
+
+alignas(256) constexpr auto MergedHullWaterfallHalves = WithControlPointRead(std::to_array<std::uint32_t>({
+    0xd8d80000, 0x1c000015, 0xbf8cc07f, 0xbe96047e, 0xbe9c047e, 0x7e20051c, 0xd4d2007e, 0x00023810,
+    0xdbfc0000, 0x02000015, 0xbe963a16, 0xbf85fff9, 0xbefe041c,
+}));
+
+alignas(256) constexpr auto MergedHullWaterfallGuarded = WithControlPointRead(std::to_array<std::uint32_t>({
+    0xdbfc0000, 0x02000015, 0xbf8cc07f, 0x7e3a0280, 0xbe9a047e, 0x7da22881, 0x7e3a0315, 0x7e040280,
+    0x7e060280, 0x7e080280, 0xbe96047e, 0xbe98047e, 0x7e200514, 0xd4d2007e, 0x00022810, 0xbefc0310,
+    0xdbfc0000, 0x0200001d, 0x89987e18, 0xbefe0418, 0xbf85fff7, 0xbefe0416, 0xbf8cc07f, 0xbefe041a,
+}));
+
+alignas(256) constexpr auto MergedHullWaterfallUnmatched = WithControlPointRead(std::to_array<std::uint32_t>({
+    0xbe96047e, 0xbe98047e, 0x7e200514, 0xd4d6007e, 0x00022810, 0xbefc0310, 0x7e3a0210, 0x163a3aa0,
+    0xd543001d, 0x047624ff, 0x00000060, 0xdbfc0000, 0x0200001d, 0x89987e18, 0xbefe0418, 0xbf85fff2,
+    0xbefe0416,
+}));
+
+alignas(256) constexpr auto MergedHullWaterfallUnguarded = WithControlPointRead(std::to_array<std::uint32_t>({
+    0x7e3a0280, 0xbe9a047e, 0x7da22881, 0x7e3a0315, 0xbefe041a, 0xbe96047e, 0xbe98047e, 0x7e200514,
+    0xd4d2007e, 0x00022810, 0xbefc0310, 0xdbfc0000, 0x0200001d, 0x89987e18, 0xbefe0418, 0xbf85fff7,
+    0xbefe0416,
+}));
+
 alignas(256) constexpr auto MergedHullHalfWords = [] {
     std::array<std::uint32_t, MergedHullCode.size() + 4u> code{};
     std::size_t at = 0;
@@ -576,6 +620,7 @@ alignas(256) constexpr std::array<std::uint16_t, 12> NextInputIndices{
 const PatchDraw Triangles{Patches, Indices};
 const PatchDraw NextInputTriangles{{4u, 3u, 1u, 2u, 2u}, NextInputIndices};
 const PatchDraw MergedTriangles{MergedPatches, Indices};
+const PatchDraw MergedGroupedTriangles{{3u, 3u, 1u, 2u, 2u, 256u, 128u, false, 0u, false, true}, Indices};
 const PatchDraw MergedLastPointLevels{MergedPatches, LastPointLevelIndices};
 
 struct Stages {
@@ -1307,6 +1352,8 @@ int main(int argc, char** argv) {
         ExpectRefusal(target, ShaderStage::TessellationControl, MergedHullForeignRecord, "outside its own control point's record", MergedTriangles);
         ExpectRefusal(target, ShaderStage::TessellationControl, MergedHullDivergentBarrier, "s_barrier that some invocations do not reach", MergedTriangles);
         ExpectRefusal(target, ShaderStage::TessellationControl, MergedHullOutsidePatch, "reads LDS outside its patch's control point records", MergedTriangles);
+        ExpectRefusal(target, ShaderStage::TessellationControl, MergedHullWaterfallUnmatched, "not affine in the control point and relative patch", MergedGroupedTriangles);
+        ExpectRefusal(target, ShaderStage::TessellationControl, MergedHullWaterfallUnguarded, "not affine in the control point and relative patch", MergedGroupedTriangles);
         ExpectRefusal(target, ShaderStage::TessellationControl, MergedHullReadLane, "another lane's register", MergedTriangles);
         RequireMergedHullWithoutSubgroups(target);
         RequireMergedHullConstantIndices(target);
@@ -1315,6 +1362,9 @@ int main(int argc, char** argv) {
         RequirePatches(*device, target, MergedHullHalfWords, "merged hull program passing a value through 16-bit LDS writes and reads", MergedTriangles, MergedHullHalfWords);
         RequirePatches(*device, target, MergedHullHalfRecord, "merged hull program writing its own record's position in 16-bit halves", MergedTriangles, MergedHullHalfRecord);
         RequireBarrierBeforeRingReadBack(target);
+        RequirePatches(*device, target, MergedHullWaterfallAddress, "merged hull program reading its control point at an address of a waterfall loop's key", MergedGroupedTriangles, MergedHullWaterfallAddress);
+        RequirePatches(*device, target, MergedHullWaterfallHalves, "merged hull program testing both halves of a waterfall loop's remaining lanes", MergedGroupedTriangles, MergedHullWaterfallHalves);
+        RequirePatches(*device, target, MergedHullWaterfallGuarded, "merged hull program using an address written under the lanes that enter a waterfall loop", MergedGroupedTriangles, MergedHullWaterfallGuarded);
         RequirePatches(*device, target, MergedHullRingReadBack, "merged hull program reading control point 2's level back from the off-chip ring", MergedLastPointLevels, MergedHullRingReadBack);
         RequireCounterClockwise(*device, target);
         RequireLevelClamps(*device, target);
