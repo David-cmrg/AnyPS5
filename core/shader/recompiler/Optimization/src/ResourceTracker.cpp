@@ -4068,10 +4068,7 @@ private:
         image.dimensionQueryOnly = image.dimensionQueryOnly && op == IrOpcode::ImageQueryDimensions;
         image.sampledOnly = image.sampledOnly && ImageOpcodeInfoOf(op).needsSampler;
         if ((memory.imageSampleFlags & RdnaImageSampleFlagCompare) != 0u) {
-            if (image.dimension == RdnaImageDimension::Dim3D) {
-                if ((memory.imageSampleFlags & (RdnaImageSampleFlagLod | RdnaImageSampleFlagDerivative)) != 0u) image.emulatedCompare |= EmulatedCompare::Unsupported;
-                if ((memory.imageSampleFlags & RdnaImageSampleFlagLevelZero) == 0u) image.emulatedCompare |= EmulatedCompare::RequiresSingleLevel;
-            }
+            if (image.dimension == RdnaImageDimension::Dim3D && (memory.imageSampleFlags & RdnaImageSampleFlagLevelZero) == 0u) image.emulatedCompare |= EmulatedCompare::RequiresSingleLevel;
             if (op == IrOpcode::ImageGatherRaw && (memory.imageSampleFlags & RdnaImageSampleFlagGatherHorizontal) != 0u) image.emulatedCompare |= EmulatedCompare::Unsupported;
         } else if (ImageOpcodeInfoOf(op).needsSampler) {
             const bool cornerGather = op == IrOpcode::ImageGatherRaw && (memory.imageSampleFlags & RdnaImageSampleFlagGatherHorizontal) == 0u;

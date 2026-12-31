@@ -47,6 +47,15 @@ alignas(256) constexpr std::array<std::uint32_t, 13> CompareLevelZeroOffset{
 alignas(256) constexpr std::array<std::uint32_t, 13> CompareImplicitLevel{
     0x34020085, 0xe0381000, 0x80000201, 0xe0301010, 0x80000601, 0x34020082, 0xbf8c3f70, 0xf0a00110, 0x00820703, 0xbf8c3f70, 0xe0701000, 0x80010701, 0xbf810000,
 };
+alignas(256) constexpr std::array<std::uint32_t, 13> CompareExplicitLevel{
+    0x34020085, 0xe0381000, 0x80000201, 0xe0341010, 0x80000601, 0x34020082, 0xbf8c3f70, 0xf0b00110, 0x00820803, 0xbf8c3f70, 0xe0701000, 0x80010801, 0xbf810000,
+};
+alignas(256) constexpr std::array<std::uint32_t, 13> CompareExplicitLevelOffset{
+    0x34020085, 0xe0381000, 0x80000201, 0xe0341010, 0x80000601, 0x34020082, 0xbf8c3f70, 0xf0f00110, 0x00820802, 0xbf8c3f70, 0xe0701000, 0x80010801, 0xbf810000,
+};
+alignas(256) constexpr std::array<std::uint32_t, 17> CompareGradient{
+    0x34020085, 0xe0381000, 0x80000201, 0xe0341010, 0x80000601, 0x34020082, 0xbf8c3f70, 0x7e1202f6, 0xf0a80116, 0x00820803, 0x09070907, 0x05040907, 0x00000006, 0xbf8c3f70, 0xe0701000, 0x80010801, 0xbf810000,
+};
 
 alignas(256) constexpr std::array<std::uint32_t, 16> PixelCompareLevelZero{
     0x7e000f00, 0x34020085, 0xe0381000, 0x80000201, 0xe0301010, 0x80000601, 0x34020082, 0xbf8c3f70, 0xf0bc0110, 0x00820703, 0xbf8c3f70, 0xe0701000, 0x80010701, 0xf800180f, 0x07070707, 0xbf810000,
@@ -85,7 +94,7 @@ struct Variant {
 };
 
 bool Offsets(const Variant& variant) {
-    return variant.code.data() == CompareLevelZeroOffset.data();
+    return variant.code.data() == CompareLevelZeroOffset.data() || variant.code.data() == CompareExplicitLevelOffset.data();
 }
 
 std::array<std::uint32_t, 8> TextureDescriptor(const Volume& volume) {
@@ -145,6 +154,7 @@ void FillTexels(const Volume& volume) {
 
 void FillInput(const Variant& variant, std::uint32_t seed) {
     constexpr std::array<float, 8> extremes{3.0e6f, -3.0e6f, 1000.4375f, -65.3125f, -std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN(), -0.0f};
+    constexpr std::array<float, 8> levels{0.0f, 0.4f, 1.0f, 7.0f, -3.0f, 65536.0f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()};
     std::mt19937 random(seed);
     const auto unit = [&] { return static_cast<float>(random() >> 8u) * 0x1.0p-24f; };
     const std::array<int, 3> extents{variant.volume.width, variant.volume.height, variant.volume.depth};
@@ -159,6 +169,7 @@ void FillInput(const Variant& variant, std::uint32_t seed) {
             if (tid % 8u == 6u && axis == tid / 8u % 3u) coordinate = extremes[tid / 8u];
             row[2u + axis] = std::bit_cast<std::uint32_t>(coordinate);
         }
+        row[5] = std::bit_cast<std::uint32_t>(levels[(tid + seed) % levels.size()]);
     }
 }
 
@@ -395,6 +406,16 @@ int main() {
                 Run(*device, {codes[seed % 3u], volume, {seed % 8u, (seed / 3u) % 8u, (seed * 5u + 2u) % 8u}, 2u, function, filters[5], std::string(codeNames[seed % 3u]) + ", trilinear, per-axis clamp modes, function " + std::to_string(function)}, seed);
             }
         }
+        const std::array<std::span<const std::uint32_t>, 3> levelCodes{CompareExplicitLevel, CompareExplicitLevelOffset, CompareGradient};
+        constexpr std::array<const char*, 3> levelNames{"image_sample_c_l", "image_sample_c_l_o", "image_sample_c_d"};
+        for (std::uint32_t clamp = 0; clamp < 8u; ++clamp) {
+            for (std::uint32_t code = 0; code < levelCodes.size(); ++code) {
+                ++seed;
+                const auto function = 1u + seed % 6u;
+                const auto filter = seed % static_cast<std::uint32_t>(filters.size());
+                Run(*device, {levelCodes[code], volumes[seed % 2u], {clamp, (clamp + code) % 8u, clamp}, 2u, function, filters[filter], std::string(levelNames[code]) + " of a volume with one level, " + filterNames[filter] + ", clamp mode " + std::to_string(clamp) + ", function " + std::to_string(function)}, seed);
+            }
+        }
         for (std::uint32_t clamp = 0; clamp < 8u; ++clamp) {
             for (const std::uint32_t filter : {2u, 3u, 5u}) {
                 ++seed;
@@ -415,6 +436,7 @@ int main() {
         RequireRefused(*device, {CompareLevelZero, volumes[0], {0u, 0u, 0u}, 0u, 3u, filters[5], "a sampler with different minification and magnification filters", false, 1u}, "equal point or bilinear");
         RequireRefused(*device, {CompareLevelZero, volumes[0], {6u, 0u, 0u}, 3u, 3u, filters[5], "a border color table"}, "border color table");
         RequireRefused(*device, {CompareImplicitLevel, {Format32Float, 8, 4, 4, 1u}, {0u, 0u, 0u}, 0u, 3u, filters[5], "an implicit level of a volume with two levels"}, "single mip level");
+        for (std::uint32_t code = 0; code < levelCodes.size(); ++code) RequireRefused(*device, {levelCodes[code], {Format32Float, 8, 4, 4, 1u}, {0u, 0u, 0u}, 0u, 3u, filters[5], std::string(levelNames[code]) + " of a volume with two levels"}, "single mip level");
         std::puts("image 3D depth comparison tests passed");
         return 0;
     } catch (const std::exception& error) {
