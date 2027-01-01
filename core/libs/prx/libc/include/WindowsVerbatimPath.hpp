@@ -286,4 +286,10 @@ inline std::filesystem::path NativeVerbatimPath_nid_no_patch(
 }
 #endif
 
+inline std::filesystem::path HostCallPath_nid_no_patch(const std::filesystem::path& path) {
+    std::error_code error;
+    auto verbatim = NativeVerbatimPath_nid_no_patch(path, error);
+    return error || !verbatim.native().starts_with(std::filesystem::path(R"(\\?\)").native()) ? path : verbatim;
+}
+
 #endif

@@ -514,7 +514,7 @@ static std::FILE* OpenNullDeviceForReopen(const std::filesystem::path&, const st
 static int OpenFailure(const std::filesystem::path& path, bool writes, int hostError) {
     const int error = GuestErrnoFromHost_nid_no_patch(hostError);
     std::error_code status;
-    return writes && error == 13 && std::filesystem::is_directory(path, status) ? 21 : error;
+    return writes && error == 13 && std::filesystem::is_directory(HostCallPath_nid_no_patch(path), status) ? 21 : error;
 }
 
 static void* (*g_beginClosingDescriptor)(int) = nullptr;
@@ -727,7 +727,7 @@ FileStream* APS5_VABI freopen_nid_postfix(const char* filename, const char* mode
 #ifdef _WIN32
         const bool directory = !parsed->writes && [&] {
             std::error_code status;
-            return std::filesystem::is_directory(path, status);
+            return std::filesystem::is_directory(HostCallPath_nid_no_patch(path), status);
         }();
         bool reopened = archived ? ReopenArchived(stream, path)
             : stream->Reopen(path, parsed->native.c_str(), directory ? OpenDirectoryDescriptor : OpenNativeDescriptor, directory);
@@ -867,7 +867,7 @@ FileStream* APS5_VABI fopen_nid_no_patch(const char* filename, const char* mode)
         const int hostError = errno;
 #ifdef _WIN32
         std::error_code status;
-        if (!parsed->writes && GuestErrnoFromHost_nid_no_patch(hostError) == 13 && std::filesystem::is_directory(fpath, status)) {
+        if (!parsed->writes && GuestErrnoFromHost_nid_no_patch(hostError) == 13 && std::filesystem::is_directory(HostCallPath_nid_no_patch(fpath), status)) {
             FileStream* directory = OpenDirectoryStream(fpath);
             if (directory) errno = callerErrno;
             return directory;

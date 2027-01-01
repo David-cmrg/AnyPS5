@@ -1,0 +1,12 @@
+if(BUILD_TESTING)
+    add_test_executable(guest_literal_file_names_tests ${LIBS_INCLUDE_DIR}/tests/GuestLiteralFileNames.cpp)
+    target_include_directories(guest_literal_file_names_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_literal_file_names_tests PRIVATE libkernel_sys libkernel libc)
+    configure_windows_unwind(guest_literal_file_names_tests)
+    add_test(NAME guest_literal_file_names COMMAND guest_literal_file_names_tests)
+    set_tests_properties(guest_literal_file_names PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_literal_file_names PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel_sys>")
+    endif()
+endif()

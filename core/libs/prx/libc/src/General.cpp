@@ -549,7 +549,7 @@ void RejectNonDirectory(const std::filesystem::path& host, bool archived) {
     auto target = host;
     while (!target.has_filename() && target.has_relative_path()) target = target.parent_path();
     std::error_code error;
-    const auto status = std::filesystem::status(target, error);
+    const auto status = std::filesystem::status(HostCallPath_nid_no_patch(target), error);
     if (std::filesystem::is_directory(status)) return;
     if (std::filesystem::exists(status) ||
         (archived && AppArchiveOnly_nid_no_patch(target) && !AppArchiveHasDirectory_nid_no_patch(target)))

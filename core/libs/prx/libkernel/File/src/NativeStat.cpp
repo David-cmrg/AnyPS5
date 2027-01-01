@@ -54,7 +54,7 @@ static bool NativeStatPath(const std::filesystem::path& path, std::filesystem::p
         return true;
     }
     std::error_code error;
-    prepared = WindowsAbsolutePath_nid_no_patch(path, error);
+    prepared = NeedsVerbatimPrefix_nid_no_patch(path) ? NativeVerbatimPath_nid_no_patch(path, error) : WindowsAbsolutePath_nid_no_patch(path, error);
     if (error) {
         errno = FilesystemError(error);
         return false;

@@ -299,7 +299,7 @@ bool ReadDirectoryEntryName(const GuestDirectoryEntry* const* pointer, std::stri
     return false;
 }
 std::uint8_t DirectoryType(Directory& directory, const std::filesystem::path& component) {
-    const auto path = directory.path / component;
+    const auto path = HostCallPath_nid_no_patch(directory.path / component);
     std::error_code error;
     auto status = std::filesystem::symlink_status(path, error);
 #ifndef _WIN32

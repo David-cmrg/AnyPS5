@@ -7,6 +7,7 @@
 #include "prx/libkernel/File/include/WindowsSymbolicLink.hpp"
 #endif
 #include "General.hpp"
+#include "WindowsVerbatimPath.hpp"
 
 inline int FilesystemError(const std::error_code& error) {
     if (error == std::errc::no_such_file_or_directory) return 2;
@@ -113,7 +114,8 @@ inline LinkPrefix_nid_no_patch LinkPrefixState_nid_no_patch(const std::filesyste
 inline int PrefixError_nid_no_patch(const std::filesystem::path& native) {
     std::error_code error;
     const auto trimmed = native.has_filename() ? native : native.parent_path();
-    for (auto prefix = trimmed.parent_path(); prefix.has_relative_path(); prefix = prefix.parent_path()) {
+    for (auto parent = trimmed.parent_path(); parent.has_relative_path(); parent = parent.parent_path()) {
+        const auto prefix = HostCallPath_nid_no_patch(parent);
         const auto link = LinkPrefixState_nid_no_patch(prefix);
         if (link == LinkPrefix_nid_no_patch::TooManyLinks) return 62;
         if (link == LinkPrefix_nid_no_patch::BlockedByFile) return 20;

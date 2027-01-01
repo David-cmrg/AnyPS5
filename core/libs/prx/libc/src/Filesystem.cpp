@@ -172,7 +172,7 @@ extern "C" int APS5_VABI remove_nid_postfix(const char* path) {
         const auto resolved = ResolvePath_nid_no_patch(copy.c_str());
         if (FinalPathComponentIsDot_nid_no_patch(copy.c_str())) {
             std::error_code statusError;
-            const auto status = std::filesystem::status(resolved, statusError);
+            const auto status = std::filesystem::status(HostCallPath_nid_no_patch(resolved), statusError);
             if (statusError) { errno = FilesystemError(statusError); return -1; }
             if (!std::filesystem::exists(status)) { errno = 2; return -1; }
             if (!std::filesystem::is_directory(status)) { errno = 20; return -1; }

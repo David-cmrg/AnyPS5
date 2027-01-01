@@ -406,7 +406,7 @@ static int SceIoErrorFromErrno(int error) {
 static int TrailingSlashCreationError(const std::filesystem::path& native, int flags) {
     if ((flags & SCE_KERNEL_O_CREAT) == 0 || native.has_filename() || !native.has_relative_path()) return 0;
     std::error_code error;
-    const auto status = std::filesystem::status(native, error);
+    const auto status = std::filesystem::status(HostCallPath_nid_no_patch(native), error);
     if (error) return FilesystemError(error);
     return status.type() == std::filesystem::file_type::not_found ? 2 : 0;
 }
@@ -417,7 +417,7 @@ static int CreationThroughSeparatorError(const std::filesystem::path& native, in
     auto target = native;
     while (!target.has_filename() && target.has_relative_path()) target = target.parent_path();
     std::error_code error;
-    const auto status = std::filesystem::status(target, error);
+    const auto status = std::filesystem::status(HostCallPath_nid_no_patch(target), error);
     if (status.type() == std::filesystem::file_type::not_found) return 2;
     if (error) return FilesystemError(error);
     return std::filesystem::is_directory(status) ? 0 : 20;
