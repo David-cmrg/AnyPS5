@@ -1096,18 +1096,21 @@ short UnrequestedHangUp(int descriptor, int value) {
 }
 #endif
 #ifdef __linux__
-bool NeverConnectedStream(Socket& socket) {
+bool ClosedTcpStream(const Socket& socket) {
     if (socket.type != 1 || (socket.family != 2 && socket.family != 28)) return false;
-    {
-        std::lock_guard lock(socket.modeMutex);
-        if (socket.connectStarted) return false;
-    }
     const int saved = errno;
     tcp_info info{};
     socklen_t size = sizeof(info);
     const bool closed = ::getsockopt(socket.value, IPPROTO_TCP, TCP_INFO, &info, &size) == 0 && info.tcpi_state == TCP_CLOSE;
     errno = saved;
     return closed;
+}
+bool NeverConnectedStream(Socket& socket) {
+    {
+        std::lock_guard lock(socket.modeMutex);
+        if (socket.connectStarted) return false;
+    }
+    return ClosedTcpStream(socket);
 }
 #endif
 [[noreturn]] void ThrowReadEndWritable(int descriptor) {
@@ -1286,6 +1289,14 @@ bool ReadableNow(const Socket& socket) {
     entry.events = POLLIN;
     return ::poll(&entry, 1, 0) > 0;
 #endif
+}
+bool SendShut(Socket& socket) {
+    std::lock_guard lock(socket.modeMutex);
+    return socket.sendShut;
+}
+bool ListenerShut(Socket& socket) {
+    std::lock_guard lock(socket.modeMutex);
+    return socket.listenerShut;
 }
 bool ReceiveShut(Socket& socket) {
     std::lock_guard lock(socket.modeMutex);
@@ -2406,8 +2417,12 @@ int GuestSockets::Poll(KernelSocketPoll::Entry* entries, int count, int timeoutM
         request.events = NativeReadable;
         native.push_back(request);
     }
+    const auto shutWriter = [&](int index) {
+        auto& socket = *held[static_cast<std::size_t>(index)];
+        return (entries[index].events & KernelSocketPoll::Writable) != 0 && ListenerShut(socket) && SendShut(socket);
+    };
     for (int index = 0; index < count; ++index)
-        if (shutReader(index)) timeoutMilliseconds = 0;
+        if (shutReader(index) || shutWriter(index)) timeoutMilliseconds = 0;
 #ifdef __APPLE__
     const bool waitsForUrgent = std::any_of(entries, entries + count, [](const auto& entry) { return (entry.events & KernelSocketPoll::Urgent) != 0; });
 #else
@@ -2444,7 +2459,7 @@ int GuestSockets::Poll(KernelSocketPoll::Entry* entries, int count, int timeoutM
         }
 #ifdef __linux__
         for (std::size_t index = 0; index < held.size(); ++index)
-            native[index].fd = NeverConnectedStream(*held[index]) && !ReceiveShut(*held[index]) ? -1 : held[index]->value;
+            native[index].fd = NeverConnectedStream(*held[index]) ? -1 : held[index]->value;
 #endif
 #ifdef _WIN32
         result = WSAPoll(native.data(), static_cast<ULONG>(native.size()), slice);
@@ -2484,7 +2499,7 @@ int GuestSockets::Poll(KernelSocketPoll::Entry* entries, int count, int timeoutM
         short revents = 0;
         if ((events & NativeReadable) || shutReader(index)) revents = static_cast<short>(revents | KernelSocketPoll::Readable);
         if (events & NativeUrgent) revents = static_cast<short>(revents | KernelSocketPoll::Urgent);
-        if (events & NativeWritable) revents = static_cast<short>(revents | KernelSocketPoll::Writable);
+        if ((events & NativeWritable) || shutWriter(index)) revents = static_cast<short>(revents | KernelSocketPoll::Writable);
         if (events & (POLLERR | POLLNVAL)) revents = static_cast<short>(revents | KernelSocketPoll::Error);
         if (events & POLLHUP) revents = static_cast<short>(revents | KernelSocketPoll::HangUp);
 #ifdef _WIN32
@@ -2859,10 +2874,6 @@ int APS5_VABI socketpair_nid_postfix(int family, int type, int protocol, int* de
         return Fail(12);
     }
 }
-static bool ListenerShut(Socket& socket) {
-    std::lock_guard lock(socket.modeMutex);
-    return socket.listenerShut;
-}
 #ifdef _WIN32
 static int ConnectFailure(Socket& socket) {
     std::lock_guard lock(socket.modeMutex);
@@ -2982,7 +2993,7 @@ int APS5_VABI connect_nid_postfix(int descriptor, const void* address, std::uint
     if (socket->family != GuestUnix && socket->type == 2 && address && length >= 2 && static_cast<const unsigned char*>(address)[1] == 0
         && Disconnect(*socket) != 0)
         return -1;
-    if (socket->type == 1 && Listening(*socket)) return Fail(45);
+    if (socket->type == 1 && (ListenerShut(*socket) || Listening(*socket))) return Fail(45);
     if (socket->family == GuestUnix && socket->type != 2 && !socket->peer.expired()) return Fail(56);
     const int mapped = LongMappedDualStack(*socket, address, length);
     if (mapped < 0) return -1;
@@ -3192,6 +3203,7 @@ static std::int64_t SendWithoutSignal(int descriptor, const void* buffer, std::u
     if (!socket) return -1;
     if ((flags & ~GuestSendFlags) != 0) return Fail(45);
     if (length > INT_MAX) return Fail(40);
+    if (socket->type == 2 && SendShut(*socket)) return Fail(32);
     if (SendBeforeConnect(*socket)) return Fail(57);
     if (RecordOverSendBuffer(*socket, length)) return Fail(40);
     if (!buffer && length) return Fail(14);
@@ -3286,6 +3298,7 @@ int APS5_VABI bind_nid_postfix(int descriptor, const void* address, std::uint32_
     if (mapped < 0) return -1;
     if (!Address(socket->family, address, mapped ? 28 : length, native, size)) return -1;
     if (socket->type == 1 && Multicast(native)) return Fail(47);
+    if (ListenerShut(*socket)) return Fail(22);
     std::unique_lock lock(socket->modeMutex, std::defer_lock);
     if (socket->type == 2) lock.lock();
     if (::bind(socket->value, reinterpret_cast<sockaddr*>(&native), size)) return Fail(NativeError());
@@ -3325,7 +3338,11 @@ int APS5_VABI shutdown_nid_postfix(int descriptor, int how) {
     if (how < 0 || how > 2) return Fail(22);
     sockaddr_storage peer{};
     socklen_t size = sizeof(peer);
-    const bool listener = how != 1 && socket->type == 1 && (ListenerShut(*socket) || Listening(*socket));
+    const bool listener = socket->type == 1 && (ListenerShut(*socket) || Listening(*socket));
+    if (listener && how == 1) how = 2;
+#ifdef __linux__
+    if (!listener && ClosedTcpStream(*socket)) return Fail(57);
+#endif
     const bool unconnected = listener || (socket->type == 2 && ::getpeername(socket->value, reinterpret_cast<sockaddr*>(&peer), &size) != 0);
     {
         std::lock_guard lock(socket->modeMutex);
@@ -3498,6 +3515,7 @@ static std::int64_t SendToWithoutSignal(int descriptor, const void* buffer, std:
     if (!socket) return -1;
     if ((flags & ~GuestSendFlags) != 0) return Fail(45);
     if (length > INT_MAX) return Fail(40);
+    if (socket->type == 2 && SendShut(*socket)) return Fail(32);
     if (!address && SendBeforeConnect(*socket)) return Fail(57);
     if (RecordOverSendBuffer(*socket, length)) return Fail(40);
     if (!buffer && length) return Fail(14);

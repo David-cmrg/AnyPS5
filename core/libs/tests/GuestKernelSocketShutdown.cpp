@@ -22,6 +22,13 @@ constexpr int ErrorNotSocket = 38;
 constexpr int ErrorNotConnected = 57;
 constexpr int ErrorConnectionAborted = 53;
 constexpr int ErrorWouldBlock = 35;
+constexpr int ErrorBrokenPipe = 32;
+constexpr int ErrorNotSupported = 45;
+
+constexpr int NoSignal = 0x20000;
+constexpr short PollReadable = 0x1;
+constexpr short PollWritable = 0x4;
+constexpr short PollHangUp = 0x10;
 
 constexpr int SetStatusFlags = 4;
 constexpr int NonBlocking = 4;
@@ -202,6 +209,57 @@ void AuditConnectedTcpStream() {
     Require(close_nid_postfix(listener) == 0);
 }
 
+short Polled(int descriptor) {
+    GuestPollDescriptor entry{descriptor, PollReadable | PollWritable, 0};
+    Require(poll_nid_postfix(&entry, 1, 0) >= 0);
+    return entry.revents;
+}
+
+short Selected(int descriptor) {
+    std::array<std::uint64_t, 16> read{};
+    std::array<std::uint64_t, 16> write{};
+    const std::uint64_t bit = std::uint64_t{1} << (descriptor % 64);
+    read[descriptor / 64] = write[descriptor / 64] = bit;
+    const std::int64_t immediately[2]{};
+    Require(select_nid_postfix(descriptor + 1, read.data(), write.data(), nullptr, immediately) >= 0);
+    return static_cast<short>(((read[descriptor / 64] & bit) != 0 ? PollReadable : 0) | ((write[descriptor / 64] & bit) != 0 ? PollWritable : 0));
+}
+
+void AuditConnectAfterShutdown(int how) {
+    const int listener = socket_nid_postfix(AfInet, SockStream, 0);
+    std::array<unsigned char, 16> address{16, AfInet, 0, 0, 127, 0, 0, 1};
+    std::uint32_t size = address.size();
+    Require(listener >= 0 && bind_nid_postfix(listener, address.data(), size) == 0 && listen_nid_postfix(listener, 4) == 0);
+    Require(getsockname_nid_postfix(listener, address.data(), &size) == 0);
+
+    const int client = socket_nid_postfix(AfInet, SockStream, 0);
+    Require(client >= 0 && Fails(shutdown_nid_postfix(client, how), ErrorNotConnected));
+    Require(Polled(client) == 0 && Selected(client) == 0);
+    char buffer[4]{};
+    Require(Fails(recv_nid_postfix(client, buffer, sizeof(buffer), 0), ErrorNotConnected));
+    Require(connect_nid_postfix(client, address.data(), size) == 0);
+    const int server = accept_nid_postfix(listener, nullptr, nullptr);
+    Require(server >= 0 && Polled(client) == PollWritable);
+    Require(send_nid_postfix(client, "ping", 4, NoSignal) == 4);
+    Require(recv_nid_postfix(server, buffer, sizeof(buffer), 0) == 4 && std::memcmp(buffer, "ping", 4) == 0);
+    Require(send_nid_postfix(server, "pong", 4, NoSignal) == 4);
+    Require(recv_nid_postfix(client, buffer, sizeof(buffer), 0) == 4 && std::memcmp(buffer, "pong", 4) == 0);
+    for (const int descriptor : {client, server, listener}) Require(close_nid_postfix(descriptor) == 0);
+}
+
+void AuditDatagramSendAfterShutdown(int how) {
+    const int datagram = socket_nid_postfix(AfInet, SockDgram, 0);
+    std::array<unsigned char, 16> address{16, AfInet, 0, 0, 127, 0, 0, 1};
+    std::uint32_t size = address.size();
+    Require(datagram >= 0 && bind_nid_postfix(datagram, address.data(), size) == 0);
+    Require(getsockname_nid_postfix(datagram, address.data(), &size) == 0);
+    Require(Fails(shutdown_nid_postfix(datagram, how), ErrorNotConnected));
+    Require(Fails(send_nid_postfix(datagram, "x", 1, NoSignal), ErrorBrokenPipe));
+    Require(Fails(sendto_nid_postfix(datagram, "x", 1, NoSignal, nullptr, 0), ErrorBrokenPipe));
+    Require(Fails(sendto_nid_postfix(datagram, "x", 1, NoSignal, address.data(), size), ErrorBrokenPipe));
+    Require(close_nid_postfix(datagram) == 0);
+}
+
 void AuditListenerShutdown(int how) {
     const int listener = socket_nid_postfix(AfInet, SockStream, 0);
     Require(listener >= 0);
@@ -217,6 +275,10 @@ void AuditListenerShutdown(int how) {
         std::_Exit(1);
     }
     Require(waiter.get());
+    Require(Polled(listener) == (how == ShutRd ? PollReadable : PollReadable | PollHangUp));
+    Require(Selected(listener) == (how == ShutRd ? PollReadable : PollReadable | PollWritable));
+    Require(Fails(connect_nid_postfix(listener, address.data(), size), ErrorNotSupported));
+    Require(Fails(bind_nid_postfix(listener, address.data(), size), ErrorInvalid));
 #ifdef _WIN32
     const int client = socket_nid_postfix(AfInet, SockStream, 0);
     Require(client >= 0 && connect_nid_postfix(client, address.data(), size) == 0);
@@ -244,7 +306,11 @@ int main() {
     AuditNotConnectedSockets();
     AuditConnectedSocketPair();
     AuditConnectedTcpStream();
-    AuditListenerShutdown(ShutRd);
-    AuditListenerShutdown(ShutRdWr);
+    for (const int how : {ShutRd, ShutWr, ShutRdWr}) {
+        AuditConnectAfterShutdown(how);
+        AuditListenerShutdown(how);
+    }
+    AuditDatagramSendAfterShutdown(ShutWr);
+    AuditDatagramSendAfterShutdown(ShutRdWr);
     return 0;
 }

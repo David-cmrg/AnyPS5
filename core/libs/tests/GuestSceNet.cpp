@@ -1195,8 +1195,26 @@ static void CheckUnconnectedDatagramShutdown() {
     Require(sceNetSocketClose(socket) == 0);
 }
 
+static void CheckConnectAfterShutdown(int how) {
+    const int listener = sceNetSocket("early-shutdown-listener", 2, 1, 6);
+    const int client = sceNetSocket("early-shutdown-client", 2, 1, 6);
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    std::uint32_t size = address.size();
+    Require(listener >= 0 && client >= 0);
+    Require(sceNetBind_nid_postfix(listener, address.data(), size) == 0 && sceNetListen(listener, 4) == 0);
+    Require(sceNetGetsockname(listener, address.data(), &size) == 0);
+    Require(Failed(sceNetShutdown(client, how), 57));
+    Require(sceNetConnect(client, address.data(), size) == 0);
+    const int server = sceNetAccept(listener, nullptr, nullptr);
+    Require(server >= 0);
+    char buffer[4]{};
+    Require(sceNetSend(client, "ping", 4, 0) == 4 && sceNetRecv(server, buffer, sizeof(buffer), 0) == 4 && std::memcmp(buffer, "ping", 4) == 0);
+    Require(sceNetSend(server, "pong", 4, 0) == 4 && sceNetRecv(client, buffer, sizeof(buffer), 0) == 4 && std::memcmp(buffer, "pong", 4) == 0);
+    for (const int socket : {client, server, listener}) Require(sceNetSocketClose(socket) == 0);
+}
+
 #ifndef __APPLE__
-static void CheckListenerShutdown() {
+static void CheckListenerShutdown(int how) {
     const int listener = sceNetSocket("listener-shutdown", 2, 1, 6);
     Require(listener >= 0);
     std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
@@ -1206,7 +1224,7 @@ static void CheckListenerShutdown() {
     auto waiter = std::async(std::launch::async, [listener] { return Failed(sceNetAccept(listener, nullptr, nullptr), 53); });
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     Require(waiter.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
-    Require(Failed(sceNetShutdown(listener, 0), 57));
+    Require(Failed(sceNetShutdown(listener, how), 57));
     Require(waiter.wait_for(std::chrono::seconds(1)) == std::future_status::ready && waiter.get());
 #ifdef _WIN32
     const int client = sceNetSocket("listener-shutdown-client", 2, 1, 6);
@@ -5043,10 +5061,11 @@ int main(int argc, char** argv) {
     CheckUnboundDatagramShutdown();
 #ifndef __APPLE__
     CheckUnconnectedDatagramShutdown();
+    for (const int how : {0, 1, 2}) CheckConnectAfterShutdown(how);
 #ifdef __linux__
     CheckConcurrentShutdown();
 #endif
-    CheckListenerShutdown();
+    for (const int how : {0, 1, 2}) CheckListenerShutdown(how);
 #endif
     CheckUnboundDatagramLaterAddress();
     CheckUnboundDatagramTimeoutAfterAddress();

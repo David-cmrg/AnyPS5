@@ -2361,10 +2361,14 @@ static void note_connect_pending(int s, const Sock& socket, bool pending) {
 #endif
 
 #ifdef __linux__
-static bool host_connecting(int native) {
+static bool host_tcp_state(int native, int state) {
     tcp_info info{};
     socklen_t size = sizeof(info);
-    return ::getsockopt(native, IPPROTO_TCP, TCP_INFO, &info, &size) == 0 && info.tcpi_state == TCP_SYN_SENT;
+    return ::getsockopt(native, IPPROTO_TCP, TCP_INFO, &info, &size) == 0 && info.tcpi_state == state;
+}
+
+static bool host_connecting(int native) {
+    return host_tcp_state(native, TCP_SYN_SENT);
 }
 
 static bool begin_connect(int s, const Sock& socket) {
@@ -3498,6 +3502,10 @@ int APS5_VABI sceNetShutdown(int s, int how) {
         socket = it->second;
     }
     if (how < 0 || how > 2) return fail(NET_EINVAL);
+    if (socket.listening && how == 1) how = 2;
+#ifdef __linux__
+    if (!socket.listening && socket.type == NET_SOCK_STREAM && host_tcp_state(socket.native->value, TCP_CLOSE)) return fail(NET_ENOTCONN);
+#endif
     std::lock_guard shutdownLock(socket.native->shutdownMutex);
     sockaddr_storage peer{};
     NativeLength peerLength = sizeof(peer);
