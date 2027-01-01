@@ -55,6 +55,7 @@ using AgcDriver::Graphics::StorageTexture;
 
 constexpr std::uint32_t Width = 64;
 constexpr std::uint32_t FormatRg32Float = 64;
+constexpr std::uint32_t FormatRgba16Unorm = 65;
 constexpr std::uint32_t FormatRgba16Float = 71;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t TileLinear = 0;
@@ -555,7 +556,10 @@ bool OrdersAgree(const Surface& image, bool requireWatch) {
     const auto bytes = std::size_t{image.width} * image.height * TexelBytes;
     auto other = image;
     other.format = FormatRg32Float;
+    auto created = image;
+    created.format = FormatRgba16Unorm;
     const auto first = [image](std::uint8_t* at) { Dispatch(at, image); };
+    const auto third = [created](std::uint8_t* at) { Dispatch(at, created); };
     const auto second = [other](std::uint8_t* at) { Dispatch(at, other); };
     const auto secondInPart = [other](std::uint8_t* at) { Dispatch(at, other, other.width / GroupTexels, 2); };
     const auto page = [](std::uint8_t* at) { std::memset(at + WrittenPageOffset, CpuByte, PageBytes); };
@@ -607,6 +611,7 @@ bool OrdersAgree(const Surface& image, bool requireWatch) {
     }
     passed = StepsAgree(image, requireWatch, "another format over a part, no page written", {second, first, secondInPart}) && passed;
     passed = StepsAgree(image, requireWatch, "another format written over a part", {second, first, page, secondInPart}) && passed;
+    passed = StepsAgree(image, requireWatch, "another format written over a part of a new image", {second, third, page, secondInPart}) && passed;
     passed = StepsAgree(image, requireWatch, "another format written over all of it", {second, first, page, second}) && passed;
     passed = StepsAgree(image, requireWatch, "results taken over from another format", {second, pageOfNextBlock, fill, first, secondInPart, page}, {{}, storeOverCpu}) && passed;
     passed = StepsAgree(image, requireWatch, "a page written after a part of another format's results", {second, first, secondInPart, page}) && passed;

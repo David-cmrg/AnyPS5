@@ -11906,13 +11906,14 @@ bool unitShadowTests(const Device& device, Recorder& recorder) {
     recorder.Sync();
     Require(words[3 * unit] == 0x33 && words[4 * unit - 1] == 0x33 && words[4 * unit] == 0x11, "the partial publish's bytes are wrong");
     // A CPU write into a page of unit 4 makes it stale: the publish collects the unit itself (no
-    // walk saw the store before it), copies nothing and drops it.
+    // walk saw the store before it), copies the other pages and drops it.
     static_cast<void>(CollectWritesUncached(unit4, unit));
     *static_cast<volatile std::uint8_t*>(static_cast<void*>(static_cast<std::uint8_t*>(block) + 4 * unit + 4096)) = 0x55;
-    Require(PublishShadow(unit4, unit, PublishScope::Whole, PublishReason::Hook) == 0, "a stale unit was published");
+    Require(PublishShadow(unit4, unit, PublishScope::Whole, PublishReason::Hook) == 1, "a stale unit's other pages were not published");
     Require(!shadowed(unit4, unit), "a stale unit still counts as shadowed after its publish");
     recorder.Sync();
-    Require(words[4 * unit + 4096] == 0x55 && words[4 * unit] == 0x11, "a stale unit's publish overwrote the CPU's bytes");
+    Require(words[4 * unit + 4096] == 0x55 && words[4 * unit + 4097] == 0x11 && words[4 * unit + 8191] == 0x11, "a stale unit's publish overwrote the page the CPU wrote");
+    Require(words[4 * unit] == 0x44 && words[4 * unit + 4095] == 0x44 && words[4 * unit + 8192] == 0x44 && words[5 * unit - 1] == 0x44, "a stale unit's publish left out pages the CPU did not write");
     // The slab boundary: a piece over units 127 and 128 is refused, each alone lands in its slab.
     const auto unit127 = address + 127 * unit;
     const auto unit128 = unit127 + unit;

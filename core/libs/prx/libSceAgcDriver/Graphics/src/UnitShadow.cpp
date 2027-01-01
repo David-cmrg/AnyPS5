@@ -522,11 +522,11 @@ void verifyPublished(const UnitShadow& shadow, const std::vector<SlabCopies>& co
     }
 }
 
-bool appendProduced(const UnitShadow& shadow, std::uint64_t unit, std::vector<SlabCopies>& copies, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges, std::uint64_t& bytes) {
+bool appendProduced(const UnitShadow& shadow, std::uint64_t unit, std::span<const std::pair<std::uint32_t, std::uint32_t>> produced, std::vector<SlabCopies>& copies, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges, std::uint64_t& bytes) {
     const auto& slab = shadow.slabs[static_cast<std::size_t>(unit / SlabUnits())];
     const auto [unitBegin, unitEnd] = shadow.UnitRange(unit);
     bool copied = false;
-    for (const auto& [from, to] : shadow.produced[unit]) {
+    for (const auto& [from, to] : produced) {
         const auto begin = std::max(unitBegin, shadow.UnitBegin(unit) + from);
         const auto end = std::min(unitEnd, shadow.UnitBegin(unit) + to);
         if (end <= begin) continue;
@@ -543,6 +543,19 @@ bool appendProduced(const UnitShadow& shadow, std::uint64_t unit, std::vector<Sl
         copied = true;
     }
     return copied;
+}
+
+std::vector<std::pair<std::uint32_t, std::uint32_t>> producedOutsideStores(const UnitShadow& shadow, std::uint64_t unit) {
+    constexpr std::uint32_t PageBytes = 4096;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> kept;
+    for (const auto& [from, to] : shadow.produced[unit]) {
+        for (auto at = from; at < to;) {
+            const auto stop = std::min(to, (at / PageBytes + 1) * PageBytes);
+            if (!GuestMemory::StoredOver(shadow.UnitBegin(unit) + at, stop - at, shadow.generation[unit])) AddProducedSpan(kept, at, stop);
+            at = stop;
+        }
+    }
+    return kept;
 }
 
 void noteUnwatchedStore(std::uint64_t bytes, std::uint64_t address) {
@@ -608,22 +621,19 @@ std::size_t publishUnits(const std::shared_ptr<UnitShadow>& shadow, std::uint64_
         for (auto unit = first; unit <= last; ++unit) {
             const auto k = static_cast<std::size_t>(unit - first);
             if (!selected[k] || !shadow->Live(unit)) continue;
-            if (changed[k] == GuestMemory::BlockWritten) {
-                // Newer bytes reached the import since the retile: the slab's are dead.
-                shadow->generation[unit] = 0;
-                ++ended;
-                (cpu[k] != 0 ? Stats().staleDroppedCpu : Stats().staleDroppedDriver).fetch_add(1, std::memory_order_relaxed);
-                continue;
-            }
             const auto slabIndex = static_cast<std::size_t>(unit / SlabUnits());
             const auto& slab = shadow->slabs[slabIndex];
-            if (slab == nullptr) {
+            bool copied = false;
+            if (changed[k] == GuestMemory::BlockWritten) {
+                if (slab != nullptr && !std::binary_search(overwritten.begin(), overwritten.end(), unit)) copied = appendProduced(*shadow, unit, producedOutsideStores(*shadow, unit), copies, ranges, bytes);
                 shadow->generation[unit] = 0;
-                ++ended;
-                continue;
+                if (!copied) (cpu[k] != 0 ? Stats().staleDroppedCpu : Stats().staleDroppedDriver).fetch_add(1, std::memory_order_relaxed);
+            } else if (slab == nullptr) {
+                shadow->generation[unit] = 0;
+            } else {
+                copied = appendProduced(*shadow, unit, shadow->produced[unit], copies, ranges, bytes);
+                shadow->published[unit] = 1;
             }
-            const bool copied = appendProduced(*shadow, unit, copies, ranges, bytes);
-            shadow->published[unit] = 1;
             ++ended;
             if (!copied) continue;
             slab->lastUse = Recorder::Presents();
@@ -646,6 +656,26 @@ std::size_t publishUnits(const std::shared_ptr<UnitShadow>& shadow, std::uint64_
     if (!publishOnCpu() || !recordCopiesOnCpu(*shadow, copies, ranges, bytes, checked)) recordCopies(*shadow, copies, ranges, bytes);
     if (ShadowVerify()) verifyPublished(*shadow, copies);
     return units;
+}
+
+void publishOverwritten(const std::shared_ptr<UnitShadow>& shadow, std::uint64_t first, std::uint64_t last, PublishReason reason) {
+    std::vector<std::uint8_t> changed, cpu, selected;
+    for (bool any = true; any;) {
+        any = false;
+        selected.assign(static_cast<std::size_t>(last - first + 1), 0);
+        {
+            std::lock_guard lock(Registry().mutex);
+            if (shadow->liveUnits == 0) return;
+            changedUnits(*shadow, first, last, changed, cpu);
+            for (auto unit = first; unit <= last; ++unit) {
+                const auto k = static_cast<std::size_t>(unit - first);
+                if (!shadow->Live(unit) || changed[k] != GuestMemory::BlockWritten) continue;
+                selected[k] = 1;
+                any = true;
+            }
+        }
+        if (any) publishUnits(shadow, first, last, selected, reason);
+    }
 }
 
 std::size_t publishRange(const std::shared_ptr<UnitShadow>& shadow, std::uint64_t address, std::uint64_t end, PublishScope scope, PublishReason reason) {
@@ -891,6 +921,38 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> LiveShadowedRanges(std::uin
     return ranges;
 }
 
+void ReplaceShadowed(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+    if (!UnitShadowEnabled()) return;
+    auto& registry = Registry();
+    std::lock_guard lock(registry.mutex);
+    bool ended = false;
+    for (const auto& [address, end] : ranges) {
+        for (const auto& shadow : overlapping(registry, address, end)) {
+            const auto begin = std::max(address, shadow->importBase);
+            const auto stop = std::min(end, shadow->ImportEnd());
+            if (stop <= begin || shadow->liveUnits == 0) continue;
+            for (auto unit = shadow->UnitOf(begin); unit <= shadow->UnitOf(stop - 1); ++unit) {
+                if (!shadow->Live(unit)) continue;
+                const auto base = shadow->UnitBegin(unit);
+                const auto from = static_cast<std::uint32_t>(std::max(begin, base) - base);
+                const auto to = static_cast<std::uint32_t>(std::min(stop, shadow->UnitBegin(unit + 1)) - base);
+                std::vector<std::pair<std::uint32_t, std::uint32_t>> kept;
+                for (const auto& [first, last] : shadow->produced[unit]) {
+                    if (first < from) kept.emplace_back(first, std::min(last, from));
+                    if (last > to) kept.emplace_back(std::max(first, to), last);
+                }
+                shadow->produced[unit] = std::move(kept);
+                shadow->DirtySlab(unit);
+                if (!shadow->produced[unit].empty()) continue;
+                shadow->generation[unit] = 0;
+                --shadow->liveUnits;
+                ended = true;
+            }
+        }
+    }
+    if (ended) liveChanged();
+}
+
 std::uint64_t SlabBoundary(const HostImport& import, std::uint64_t address) {
     const auto base = import.base & ~(UnitBytes - 1);
     const auto unit = (address - base) / UnitBytes;
@@ -959,6 +1021,7 @@ std::optional<ShadowDestination> ShadowDestinationFor(const Context& context, co
         if (!(begin <= unitBegin && end >= unitEnd) && unitEnd > unitBegin) GuestMemory::CollectWritesUncached(unitBegin, static_cast<std::size_t>(unitEnd - unitBegin));
         if (unit == last) break;
     }
+    publishOverwritten(shadow, first, last, PublishReason::Other);
     std::lock_guard lock(registry.mutex);
     const auto& slab = shadow->slabs[slabIndex];
     if (slab == nullptr) return std::nullopt;
@@ -1001,6 +1064,7 @@ std::vector<ShadowRun> ShadowSources(const Context& context, const HostImport& i
     }
     const auto first = shadow->UnitOf(surfaceBase + runs.front().first);
     const auto last = shadow->UnitOf(surfaceBase + runs.back().second - 1);
+    publishOverwritten(shadow, first, last, PublishReason::Upload);
     std::vector<std::uint8_t> fresh(static_cast<std::size_t>(last - first + 1), 0);
     std::vector<std::shared_ptr<ShadowSlab>> slabs(shadow->slabs.size());
     {
@@ -1122,7 +1186,7 @@ void MarkShadowed(const HostImport& import, std::span<const ShadowedRange> range
                 current->lastUse = present;
             }
         }
-        for (const auto unit : handed) appendProduced(*shadow, unit, copies, stored, storedBytes);
+        for (const auto unit : handed) appendProduced(*shadow, unit, shadow->produced[unit], copies, stored, storedBytes);
         if (changesLive) liveChanged();
     }
     if (!stored.empty()) {
@@ -1326,7 +1390,6 @@ std::vector<ShadowBdaOverlay> CollectShadowBdaOverlays(VkDevice device, std::uin
             for (std::size_t ci = 0; ci < candidates.size(); ++ci) {
                 const auto& candidate = candidates[ci];
                 const auto& shadow = candidate.shadow;
-                bool droppedStale = false;
                 for (std::size_t si = 0; si < candidate.slabs.size(); ++si) {
                     const auto s = candidate.slabs[si];
                     const auto& cache = shadow->slabCache[s];
@@ -1343,7 +1406,6 @@ std::vector<ShadowBdaOverlay> CollectShadowBdaOverlays(VkDevice device, std::uin
                         continue;
                     }
                     std::shared_ptr<ShadowSlabPin> slabPin;
-                    bool slabDroppedStale = false;
                     bool slabHadFallback = false;
                     bool anyRunChecked = false;
                     std::uint64_t minObservedGen = std::numeric_limits<std::uint64_t>::max();
@@ -1360,18 +1422,9 @@ std::vector<ShadowBdaOverlay> CollectShadowBdaOverlays(VkDevice device, std::uin
                         for (auto unit = runFirst; unit <= runLast; ++unit) {
                             if (!shadow->Live(unit)) continue;
                             const auto k = static_cast<std::size_t>(unit - runFirst);
-                            if (changed[k] == UnitNotCollected) {
+                            if (changed[k] == UnitNotCollected || changed[k] == GuestMemory::BlockWritten) {
                                 fallbacks.push_back({shadow, unit, unit, {1}});
                                 slabHadFallback = true;
-                                continue;
-                            }
-                            if (changed[k] == GuestMemory::BlockWritten) {
-                                shadow->generation[unit] = 0;
-                                shadow->published[unit] = 0;
-                                shadow->DirtySlab(unit);
-                                (cpu[k] != 0 ? Stats().staleDroppedCpu : Stats().staleDroppedDriver).fetch_add(1, std::memory_order_relaxed);
-                                slabDroppedStale = true;
-                                droppedStale = true;
                                 continue;
                             }
                             const auto& slab = shadow->slabs[s];
@@ -1406,19 +1459,14 @@ std::vector<ShadowBdaOverlay> CollectShadowBdaOverlays(VkDevice device, std::uin
                         }
                         if (anyFallback) fallbacks.push_back({shadow, runFirst, runLast, std::move(selected)});
                     }
-                    if (!slabDroppedStale && !slabHadFallback && !cache.hasFallback && !shadow->slabCache[s].dirty && anyRunChecked && minObservedGen != 0 && minObservedGen != std::numeric_limits<std::uint64_t>::max() && address <= cache.liveBegin && end >= cache.liveEnd) {
+                    if (!slabHadFallback && !cache.hasFallback && !shadow->slabCache[s].dirty && anyRunChecked && minObservedGen != 0 && minObservedGen != std::numeric_limits<std::uint64_t>::max() && address <= cache.liveBegin && end >= cache.liveEnd) {
                         shadow->slabCache[s].verifiedGen = minObservedGen;
                     }
-                }
-                if (droppedStale) {
-                    shadow->Recount();
-                    liveChanged();
                 }
             }
         } else {
             for (const auto& candidate : candidates) {
                 const auto& shadow = candidate.shadow;
-                bool droppedStale = false;
                 std::map<const ShadowSlab*, std::shared_ptr<ShadowSlabPin>> slabPins;
                 for (const auto& [runFirst, runLast] : candidate.liveRuns) {
                     changedCollectedUnits(*shadow, runFirst, runLast, candidate.failedUnits, changed, cpu);
@@ -1427,16 +1475,8 @@ std::vector<ShadowBdaOverlay> CollectShadowBdaOverlays(VkDevice device, std::uin
                     for (auto unit = runFirst; unit <= runLast; ++unit) {
                         if (!shadow->Live(unit)) continue;
                         const auto k = static_cast<std::size_t>(unit - runFirst);
-                        if (changed[k] == UnitNotCollected) {
+                        if (changed[k] == UnitNotCollected || changed[k] == GuestMemory::BlockWritten) {
                             fallbacks.push_back({shadow, unit, unit, {1}});
-                            continue;
-                        }
-                        if (changed[k] == GuestMemory::BlockWritten) {
-                            shadow->generation[unit] = 0;
-                            shadow->published[unit] = 0;
-                            shadow->DirtySlab(unit);
-                            (cpu[k] != 0 ? Stats().staleDroppedCpu : Stats().staleDroppedDriver).fetch_add(1, std::memory_order_relaxed);
-                            droppedStale = true;
                             continue;
                         }
                         const auto& slab = shadow->slabs[static_cast<std::size_t>(unit / SlabUnits())];
@@ -1470,10 +1510,6 @@ std::vector<ShadowBdaOverlay> CollectShadowBdaOverlays(VkDevice device, std::uin
                         }
                     }
                     if (anyFallback) fallbacks.push_back({shadow, runFirst, runLast, std::move(selected)});
-                }
-                if (droppedStale) {
-                    shadow->Recount();
-                    liveChanged();
                 }
             }
         }

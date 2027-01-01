@@ -10890,6 +10890,16 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
         }
         return;
     }
+    if (besideCpuWrites) {
+        GuestRanges runs;
+        for (const auto& [from, to] : stores) runs.emplace_back(from - descriptor.baseAddress, to - descriptor.baseAddress);
+        auto replaced = coveredBytes(runs);
+        for (auto& [from, to] : replaced) {
+            from += descriptor.baseAddress;
+            to += descriptor.baseAddress;
+        }
+        ReplaceShadowed(replaced);
+    }
     original.resize(static_cast<std::size_t>(guestBytes));
     // The store below compares against the guest bytes, read now when `original` does not hold
     // them (a GPU clear, a dropped or kept unit). Reading them says nothing about the image: a
