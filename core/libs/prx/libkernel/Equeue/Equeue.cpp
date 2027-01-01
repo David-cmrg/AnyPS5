@@ -1287,7 +1287,7 @@ KernelEqueueEvent EqueueDescriptorEvent(int descriptor, int16_t filter, uint16_t
             data = 0;
             eof = false;
         }
-        if (!eof && data < e->lowWater && !GuestSockets::Listening(static_cast<int>(e->event.ident))) {
+        if (!eof && data < e->lowWater && !GuestSockets::Listening(static_cast<int>(e->event.ident)) && !GuestSockets::ErrorPending(static_cast<int>(e->event.ident))) {
             return false;
         }
         e->event.data = static_cast<intptr_t>(data);

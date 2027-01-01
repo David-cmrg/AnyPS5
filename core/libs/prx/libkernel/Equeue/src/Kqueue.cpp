@@ -240,7 +240,7 @@ bool PollEdge(KernelEqueueEvent* e) {
         data = 0;
         eof = false;
     }
-    if (!eof && data < e->lowWater && !GuestSockets::Listening(static_cast<int>(e->event.ident))) {
+    if (!eof && data < e->lowWater && !GuestSockets::Listening(static_cast<int>(e->event.ident)) && !GuestSockets::ErrorPending(static_cast<int>(e->event.ident))) {
         watch.armed = false;
         return false;
     }

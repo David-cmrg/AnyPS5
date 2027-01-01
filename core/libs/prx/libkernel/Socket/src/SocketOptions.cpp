@@ -401,9 +401,8 @@ int GetSocketLevelOption(std::uintptr_t native, SocketOptionState& state, int fa
         if (type == 1 && (pending == 0 ? StreamWasReset(handle) : IsStreamReset(pending))) pending = WSAECONNRESET;
         if (pending != 0 && pending == state.reportedError) pending = 0;
         else if (pending != 0) state.reportedError = pending;
-#else
-        if (pending == 0) pending = std::exchange(state.keptError, 0);
 #endif
+        if (pending == 0) pending = std::exchange(state.keptError, 0);
 #ifdef __linux__
         if (mayLoseReset) {
             if (state.reportedError != 0) pending = 0;
