@@ -2088,6 +2088,7 @@ int APS5_VABI sceNetBind_nid_postfix(int s, const void* addr, uint32_t addrlen) 
     if (!guest_to_native_address(address.data(), addrlen, native, native_length)) return fail(NET_EINVAL);
     if (native.ss_family != (socket.family == NET_AF_INET ? AF_INET : AF_INET6)) return fail(NET_EAFNOSUPPORT);
     if (socket.type == NET_SOCK_STREAM && MulticastAddress(native)) return fail(NET_EAFNOSUPPORT);
+    if (socket.type == NET_SOCK_STREAM && socket.connectAttempted) return fail(NET_EINVAL);
     if (::bind(socket.native->value, reinterpret_cast<const sockaddr*>(&native), native_length) != 0)
         return fail(native_error());
     std::lock_guard lk(g_mutex);
@@ -2444,6 +2445,12 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
         return fail(GuestAddressError(socket, address, addrlen, true));
     }
     if (socket.listening) return fail(NET_EOPNOTSUPP);
+#ifdef __linux__
+    if (socket.type == NET_SOCK_STREAM && socket.connectAttempted && !socket.native->connectExpired.load()) {
+        if (host_connecting(socket.native->value)) return fail(NET_EALREADY);
+        if (PeerConnected(socket)) return fail(NET_EISCONN);
+    }
+#endif
     if (const int error = GuestAddressError(socket, address, addrlen, true)) return fail(error);
     sockaddr_storage native{};
     NativeLength native_length = 0;
@@ -2554,6 +2561,7 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
         }
 #elif defined(__linux__)
         if (began) end_connect(s, socket, false);
+        if (socket.type == NET_SOCK_STREAM && socket.connectPending) return fail(NET_EISCONN);
 #endif
 #if defined(_WIN32) || defined(__APPLE__)
         note_local_address(s, socket);
@@ -5730,12 +5738,14 @@ int APS5_VABI sceNetIoctl(int socketId, std::uint32_t command, void* argument) {
     constexpr std::array<std::uint32_t, 3> socketRequests{0x40047307u, 0x80047308u, 0x40047309u};
     std::shared_ptr<NativeSocketHandle> native;
     int family = 0;
+    bool listening = false;
     {
         std::lock_guard lk(g_mutex);
         const auto it = g_socks.find(socketId);
         if (it != g_socks.end()) {
             native = it->second.native;
             family = it->second.family;
+            listening = it->second.listening;
         }
     }
     if (!native) {
@@ -5765,6 +5775,10 @@ int APS5_VABI sceNetIoctl(int socketId, std::uint32_t command, void* argument) {
         if (!GuestCopyIn_nid_no_patch(&enable, argument, sizeof(enable))) return fail(NET_EFAULT);
         const int enabled = enable != 0;
         return sceNetSetsockopt(socketId, NET_SOL_SOCKET, NET_SO_NBIO, &enabled, sizeof(enabled));
+    }
+    if (listening) {
+        const int nothing = 0;
+        return GuestCopyOut_nid_no_patch(argument, &nothing, sizeof(nothing)) ? 0 : fail(NET_EFAULT);
     }
 #ifdef _WIN32
     u_long available = 0;

@@ -1,0 +1,9 @@
+# libkernel
+
+## add Functional
+
+- [connect, bind](../../../core/libs/prx/libkernel/Socket/src/Udp.cpp) (libkernel) and [sceNetConnect, sceNetBind](../../../core/libs/prx/libSceNet/Export.cpp) on a TCP socket that has already started to connect - unmeasured on a console; this follows FreeBSD 11.4. On Linux a further connect fails at once with `EALREADY` while the handshake runs, also on a blocking socket, and with `EISCONN` once connected ([`soconnectat`](https://github.com/freebsd/freebsd-src/blob/release/11.4.0/sys/kern/uipc_socket.c#L993-L1005)), where the host would wait or return 0. A bind after any connect attempt, a refused one included, fails with `EINVAL`, as [`in_pcbbind`](https://github.com/freebsd/freebsd-src/blob/release/11.4.0/sys/netinet/in_pcb.c#L355-L356) does once the socket has a local port. Known gap: after a refused connect on Linux `getsockname` reports the kept port with the address 0.0.0.0, where FreeBSD keeps the address as well.
+
+## change While another `connect` on the socket is in progress, blocking or non-blocking
+
+- [bind, connect](../../../core/libs/prx/libkernel/Socket/src/Udp.cpp) (libkernel) on a stream socket fail with `EAFNOSUPPORT` for an IPv4 (`224.0.0.0/4`) or IPv6 (`ff00::/8`) multicast address, which was not measured on a PS5; this follows FreeBSD 11.4's [`tcp_usr_bind`](https://github.com/freebsd/freebsd-src/blob/release/11.4.0/sys/netinet/tcp_usrreq.c#L308-L310) and [`tcp_usr_connect`](https://github.com/freebsd/freebsd-src/blob/release/11.4.0/sys/netinet/tcp_usrreq.c#L524-L526) and their IPv6 forms. While another `connect` on the socket is in progress, a `connect` to a multicast address also gets `EAFNOSUPPORT` on Windows, where FreeBSD's [`kern_connectat`](https://github.com/freebsd/freebsd-src/blob/release/11.4.0/sys/kern/uipc_syscalls.c#L572-L575) and the Linux build answer `EALREADY`. Datagram sockets and IPv4-mapped multicast addresses still go to the host

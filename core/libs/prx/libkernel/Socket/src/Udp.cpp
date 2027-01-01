@@ -1429,11 +1429,21 @@ int UnsupportedLevelError(const Socket& socket, int level, int option, bool set)
     const bool ownFamily = socket.family == 2 && level == 0;
     return ownProtocol || ownFamily ? 42 : 22;
 }
+bool TcpConnectStarted(Socket& socket) {
+    if (socket.type != 1 || socket.family == GuestUnix) return false;
+    std::lock_guard lock(socket.modeMutex);
+    return socket.connectStarted;
+}
 #ifdef __linux__
 bool HostConnecting(NativeSocket native) {
     tcp_info info{};
     socklen_t size = sizeof(info);
     return ::getsockopt(native, IPPROTO_TCP, TCP_INFO, &info, &size) == 0 && info.tcpi_state == TCP_SYN_SENT;
+}
+int RepeatedConnectError(Socket& socket) {
+    if (!TcpConnectStarted(socket)) return 0;
+    if (HostConnecting(socket.value)) return 37;
+    return PeerConnected(socket) ? 56 : 0;
 }
 #endif
 bool SendBeforeConnect(Socket& socket) {
@@ -3005,6 +3015,9 @@ int APS5_VABI connect_nid_postfix(int descriptor, const void* address, std::uint
         return -1;
     if (socket->type == 1 && Listening(*socket)) return Fail(45);
     if (socket->family == GuestUnix && socket->type != 2 && !socket->peer.expired()) return Fail(56);
+#ifdef __linux__
+    if (const int error = RepeatedConnectError(*socket)) return Fail(error);
+#endif
     const int mapped = LongMappedDualStack(*socket, address, length);
     if (mapped < 0) return -1;
     sockaddr_storage native{};
@@ -3025,6 +3038,7 @@ int APS5_VABI connect_nid_postfix(int descriptor, const void* address, std::uint
 #ifdef __linux__
     if (socket->type == 1 && socket->connectFailure) return Fail(socket->connectFailure);
     const bool retried = socket->type == 1 && socket->connectStarted;
+    const bool pending = socket->type == 1 && socket->connectPending;
 #endif
     socket->options.reportedError = 0;
     socket->options.keptError = 0;
@@ -3081,6 +3095,7 @@ int APS5_VABI connect_nid_postfix(int descriptor, const void* address, std::uint
         std::lock_guard connected(socket->modeMutex);
         --socket->connectsInHost;
         socket->connectPending = socket->connectsInHost > 0;
+        if (pending) return Fail(56);
     }
 #endif
 #ifdef _WIN32
@@ -3309,6 +3324,7 @@ int APS5_VABI bind_nid_postfix(int descriptor, const void* address, std::uint32_
     if (socket->type == 1 && Multicast(native)) return Fail(47);
     std::unique_lock lock(socket->modeMutex, std::defer_lock);
     if (socket->type == 2) lock.lock();
+    if (socket->type != 2 && TcpConnectStarted(*socket)) return Fail(22);
     if (::bind(socket->value, reinterpret_cast<sockaddr*>(&native), size)) return Fail(NativeError());
     if (socket->type == 2) socket->localAddressCleared = false;
     return 0;
@@ -3467,7 +3483,7 @@ int APS5_VABI ioctl_nid_postfix(int descriptor, std::uint64_t request, void* arg
         return Fail(socket->family == 2 ? 49 : 45);
     }
     std::lock_guard lock(socket->modeMutex);
-    if (request == 0x4004667f && socket->receiveShut) {
+    if (request == 0x4004667f && (socket->receiveShut || (socket->type == 1 && Listening(*socket)))) {
         const int zero = 0;
         return GuestCopyOut_nid_no_patch(argument, &zero, sizeof(zero)) ? 0 : Fail(14);
     }
