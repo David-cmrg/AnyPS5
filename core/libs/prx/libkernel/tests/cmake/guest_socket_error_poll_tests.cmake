@@ -1,0 +1,7 @@
+if(BUILD_TESTING AND NOT APPLE)
+    add_test_executable(guest_socket_error_poll_tests ${LIBS_INCLUDE_DIR}/tests/GuestSocketErrorPoll.cpp)
+    target_include_directories(guest_socket_error_poll_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_socket_error_poll_tests PRIVATE libSceNet libkernel libc)
+    add_test(NAME guest_socket_error_poll COMMAND guest_socket_error_poll_tests)
+    set_tests_properties(guest_socket_error_poll PROPERTIES TIMEOUT 20)
+endif()

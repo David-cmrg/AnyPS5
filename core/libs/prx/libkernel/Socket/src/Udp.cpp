@@ -1059,6 +1059,11 @@ constexpr short GuestPollWritable = 0x4;
 constexpr short GuestPollVnodeReady = GuestPollReadable | GuestPollWritable;
 constexpr short GuestPollHangUp = 0x10;
 constexpr short GuestPollError = 0x8;
+int NativeType(NativeSocket value) {
+    int type = 0;
+    socklen_t length = sizeof(type);
+    return ::getsockopt(value, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &length) == 0 ? type : 0;
+}
 #ifdef _WIN32
 short ClosedStreamEvents(bool sendShut, short revents, short requested) {
     if ((revents & (POLLHUP | POLLERR)) != POLLHUP) return revents;
@@ -1071,11 +1076,6 @@ short ClosedStreamEvents(int descriptor, short revents, short requested) {
     if (!socket || socket->type != 1) return revents;
     std::lock_guard lock(socket->modeMutex);
     return ClosedStreamEvents(socket->sendShut, revents, requested);
-}
-bool NativeStream(NativeSocket value) {
-    int type = 0;
-    int length = sizeof(type);
-    return ::getsockopt(value, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &length) == 0 && type == SOCK_STREAM;
 }
 #elif defined(__APPLE__)
 short ClosedStreamEvents(int descriptor, short revents, short requested) {
@@ -2531,6 +2531,16 @@ extern "C" bool KernelLookupSocketNative_nid_no_patch(int descriptor, std::share
 }
 
 #ifdef __linux__
+extern "C" bool KernelNativeNeverConnected_nid_no_patch(const KernelSocketPoll::NativeOwner& owner, std::uintptr_t native) {
+    if (owner.connectStarted.load()) return false;
+    const int saved = errno;
+    tcp_info info{};
+    socklen_t size = sizeof(info);
+    const bool closed = ::getsockopt(static_cast<NativeSocket>(native), IPPROTO_TCP, TCP_INFO, &info, &size) == 0 && info.tcpi_state == TCP_CLOSE;
+    errno = saved;
+    return closed;
+}
+
 extern "C" bool KernelSocketNeverConnected_nid_no_patch(int descriptor) {
     const auto socket = Find(descriptor);
     if (!socket || !NeverConnectedStream(*socket)) return false;
@@ -4756,8 +4766,10 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
         }
         const short host = native[i].revents;
         bool forwardedStream = false;
+#ifndef __APPLE__
+        forwardedStream = !pipe && !guestAt[i] && (host & (POLLHUP | POLLERR)) != 0 && NativeType(native[i].fd) == SOCK_STREAM;
+#endif
 #ifdef _WIN32
-        forwardedStream = !guestAt[i] && (host & (POLLHUP | POLLERR)) != 0 && NativeStream(native[i].fd);
         if (forwardedStream) {
             const bool sendShut = (static_cast<const KernelSocketPoll::NativeOwner*>(held[i].get())->shutdownFlags.load() & KernelSocketPoll::SendShut) != 0;
             native[i].revents = ClosedStreamEvents(sendShut, host, native[i].events);
@@ -4766,7 +4778,8 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
 #if defined(_WIN32) || defined(__APPLE__)
         if (!pipe) native[i].revents = ClosedStreamEvents(entry.descriptor, native[i].revents, native[i].events);
 #elif defined(__linux__)
-        if (!pipe && guestAt[i] && NeverConnectedStream(*guestAt[i])) {
+        if (guestAt[i] ? !pipe && NeverConnectedStream(*guestAt[i])
+            : forwardedStream && KernelNativeNeverConnected_nid_no_patch(*static_cast<const KernelSocketPoll::NativeOwner*>(held[i].get()), static_cast<std::uintptr_t>(native[i].fd))) {
             native[i].revents = static_cast<short>(native[i].revents & ~(POLLHUP | POLLOUT | POLLWRNORM));
             if (host && !native[i].revents) readinessDropped = true;
         }
@@ -4788,6 +4801,10 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
         if ((pipe || stream) && (entry.revents & GuestPollError)) entry.revents = static_cast<short>((entry.revents & ~GuestPollError) | GuestPollHangUp);
         if ((pipe || stream) && (entry.revents & GuestPollHangUp))
             entry.revents = static_cast<short>((entry.revents & ~GuestPollWritable) | (entry.events & GuestPollReadable));
+        if (!pipe && (entry.revents & GuestPollError) && (socket ? socket->type == 2 : NativeType(native[i].fd) == SOCK_DGRAM)) {
+            entry.revents = static_cast<short>((entry.revents & ~GuestPollError) | (entry.events & (GuestPollReadable | GuestPollWritable)));
+            if (!entry.revents) readinessDropped = true;
+        }
         if (!pipe) entry.revents = static_cast<short>(entry.revents | shutAt[i]);
 #ifndef _WIN32
         if (entry.revents & GuestPollHangUp) entry.revents = static_cast<short>(entry.revents & ~GuestPollWritable);

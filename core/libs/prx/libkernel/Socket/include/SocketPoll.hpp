@@ -39,6 +39,7 @@ struct Forwards {
 struct NativeOwner {
     int (*transfer)(NativeOwner* owner, bool send, void* buffer, int length) = nullptr;
     std::atomic<unsigned> shutdownFlags{0};
+    std::atomic<bool> connectStarted{false};
 };
 constexpr unsigned ReceiveShut = 1;
 constexpr unsigned SendShut = 2;
@@ -77,6 +78,7 @@ extern "C" bool KernelLookupSocketNative_nid_no_patch(int descriptor, std::share
 extern "C" bool KernelSocketUrgentPending_nid_no_patch(std::uintptr_t native);
 #ifdef __linux__
 extern "C" bool KernelSocketNeverConnected_nid_no_patch(int descriptor);
+extern "C" bool KernelNativeNeverConnected_nid_no_patch(const KernelSocketPoll::NativeOwner& owner, std::uintptr_t native);
 #endif
 extern "C" int KernelReserveSocketNumber_nid_no_patch(std::uintptr_t native);
 extern "C" void KernelReleaseSocketNumber_nid_no_patch(int number);

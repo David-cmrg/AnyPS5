@@ -1592,7 +1592,11 @@ int PollSockets(KernelSocketPoll::Entry* entries, int count, int timeoutMillisec
             continue;
         }
         decltype(descriptors)::value_type descriptor{};
-        descriptor.fd = natives[static_cast<std::size_t>(index)]->value;
+        const auto& socket = *natives[static_cast<std::size_t>(index)];
+        descriptor.fd = socket.value;
+#ifdef __linux__
+        if (socket.stream && socket.shutdownFlags.load() == 0 && KernelNativeNeverConnected_nid_no_patch(socket, static_cast<std::uintptr_t>(socket.value))) descriptor.fd = -1;
+#endif
         if (entry.events & KernelSocketPoll::Readable) descriptor.events |= NativeReadable;
         if (entry.events & KernelSocketPoll::Urgent) descriptor.events |= NativeUrgent;
         if (entry.events & KernelSocketPoll::Writable) descriptor.events |= NativeWritable;
@@ -2187,6 +2191,7 @@ int APS5_VABI sceNetAccept(int s, void* addr, uint32_t* addrlen) {
     std::shared_ptr<NativeSocketHandle> handle;
     try {
         handle = std::make_shared<NativeSocketHandle>(accepted, true);
+        handle->connectStarted = true;
     } catch (const std::bad_alloc&) {
         close_socket(accepted);
         return fail(12);
@@ -2469,6 +2474,7 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
         std::lock_guard lock(g_mutex);
         const auto current = g_socks.find(s);
         if (current != g_socks.end() && current->second.native == socket.native) current->second.connectAttempted = true;
+        socket.native->connectStarted = true;
     }
     if (socket.native->connectExpired.load()) return fail(ExpiredConnectError(socket));
     const int connectTimeout = socket.native->connectTimeout;
