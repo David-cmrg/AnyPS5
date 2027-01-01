@@ -3216,7 +3216,8 @@ std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std
             const bool stored = stores != storedPages.end() && stores->second.pages[page] > since;
             listed[page] = (stored && !(rewatched && stores->second.pages[page] == rewatch->second.pages[page])) || (window != tracker.windowPages.end() && window->second.pages[page] > since);
         }
-        if (cpu && !any && !(rewatched && tracker.cpuStampOf(block) == std::ranges::max(rewatch->second.pages))) {
+        const bool storedOutside = noted != tracker.cpuPages.end() && tracker.cpuStampOf(block) == std::ranges::max(noted->second.pages) && tracker.newestUnknownMark(block) <= since;
+        if (cpu && !any && !storedOutside && !(rewatched && tracker.cpuStampOf(block) == std::ranges::max(rewatch->second.pages))) {
             append(begin, stop);
             continue;
         }

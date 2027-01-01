@@ -866,6 +866,28 @@ void CheckGpuWriteNotListed() {
     Require(written.empty(), "a block only a GPU write stamped was listed as written by the CPU");
 }
 
+void CheckStoreOutsideRangeNotListed() {
+    void* memory = AllocateWatched(Block);
+    const auto base = reinterpret_cast<std::uint64_t>(memory);
+    auto* guest = static_cast<volatile std::uint8_t*>(memory);
+    std::memset(memory, 0x11, Block);
+    using Ranges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+    Ranges written, unproven;
+    const auto since = CollectWrittenBlocks(base, Block, std::numeric_limits<std::uint64_t>::max(), written);
+    Require(since != 0 && written.empty(), "the block of the store outside the range was not collected");
+    guest[0x7123] = 0x6d;
+    CollectWrittenBlocks(base, Block, since, written);
+    Require(written == Ranges{{base + 0x7000, base + 0x8000}}, "the stored page was not listed alone in its block");
+    for (const auto& [offset, bytes] : {std::pair<std::uint64_t, std::size_t>{0, 0x4000}, {0x4000, 0x3000}, {0x8000, 0x8000}}) {
+        CollectWrittenBlocks(base + offset, bytes, since, written);
+        Require(written.empty(), "pages without a store were listed as written because the CPU stored into another page of their block");
+        CollectWrittenBlocks(base + offset, bytes, since, written, true, &unproven);
+        Require(written.empty() && unproven.empty(), "a write-back's query listed pages without a store");
+    }
+    CollectWrittenBlocks(base + 0x6000, 0x3000, since, written);
+    Require(written == Ranges{{base + 0x7000, base + 0x8000}}, "the stored page inside the range was not listed alone");
+}
+
 #if defined(__linux__)
 void CheckFailedWalkStoresAreUnproven() {
     constexpr std::size_t bytes = 4 * Block;
@@ -4078,6 +4100,7 @@ int main(int argc, char** argv) {
         CheckRepeatedPossibleStores();
         CheckOwnStore();
         CheckGpuWriteNotListed();
+        CheckStoreOutsideRangeNotListed();
         CheckUnwatch();
         CheckCpuStoresOutliveTheWatch();
         CheckNewestStamp();

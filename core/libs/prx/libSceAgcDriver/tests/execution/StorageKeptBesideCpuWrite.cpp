@@ -58,6 +58,7 @@ constexpr std::uint32_t FormatRg32Float = 64;
 constexpr std::uint32_t FormatRgba16Float = 71;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t TileLinear = 0;
+constexpr std::uint32_t TileStandard4KiB = 5;
 constexpr std::uint32_t TileStandard64KiB = 9;
 constexpr std::uint32_t TileRenderX64KiB = 27;
 constexpr std::size_t TexelBytes = 8;
@@ -204,6 +205,7 @@ struct Image {
     const char* name;
     std::uint32_t height;
     std::size_t readFrom;
+    std::uint32_t tileMode = TileLinear;
 
     std::size_t Bytes() const { return RowBytes * height; }
 };
@@ -218,7 +220,7 @@ constexpr bool RewatchSupported = false;
 
 bool ResultsSurvive(const Image& image, Beside beside, const char* name, bool requireWatch) {
     GuestSurface reference;
-    Dispatch(reference.Data(), image.height);
+    Dispatch(reference.Data(), image.height, image.tileMode);
     StorageTexture::FlushAllPending("test");
     Read(reference.Data(), SurfaceBytes);
     const auto bytes = image.Bytes() - image.readFrom;
@@ -228,7 +230,7 @@ bool ResultsSurvive(const Image& image, Beside beside, const char* name, bool re
     GuestSurface surface;
     auto* read = surface.Data() + image.readFrom;
     const auto address = reinterpret_cast<std::uint64_t>(read);
-    Dispatch(surface.Data(), image.height);
+    Dispatch(surface.Data(), image.height, image.tileMode);
     Require(std::all_of(read, read + bytes, [](std::uint8_t byte) { return byte == 0; }), "storage kept beside a CPU write: the results reached guest memory before the read, so none was pending");
     Require(!requireWatch || AgcDriver::GuestMemory::Watched(address, bytes), "storage kept beside a CPU write: the image left the write watch, so no write beside it is seen");
     auto* neighbour = read + BesideOffset;
@@ -658,6 +660,9 @@ int main(int argc, char** argv) {
             passed = ResultsSurvive(image, Beside::Rewatched, "rewatched", requireWatch) && passed;
             for (const bool unmapped : {false, true}) passed = CpuBytesSurviveOverImage(image, requireWarning, unmapped) && passed;
         }
+        constexpr Image tiled{"a tiled image smaller than its block", SmallHeight, 0, TileStandard4KiB};
+        passed = ResultsSurvive(tiled, Beside::Written, "written beside", requireWatch) && passed;
+        passed = ResultsSurvive(tiled, Beside::NeighbourDispatched, "neighbour written and dispatched", requireWatch) && passed;
         passed = EdgeSurvivesLateNeighbour(images.back(), requireWatch) && passed;
         constexpr std::array<Surface, 3> surfaces{{
             {"a linear image of two blocks", 256, 64, TileLinear},
