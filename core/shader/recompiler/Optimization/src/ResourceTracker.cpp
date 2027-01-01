@@ -4080,9 +4080,9 @@ private:
         }
     }
 
-    std::uint32_t AddSampler(std::uint32_t source, std::uint32_t pc) {
+    std::uint32_t AddSampler(std::uint32_t source, std::uint32_t pc, bool depthCompare) {
         for (std::uint32_t i = 0; i < m_info.samplers.size(); i++) {
-            if (m_info.samplers[i].source == source) {
+            if (m_info.samplers[i].source == source && m_info.samplers[i].depthCompare == depthCompare) {
                 m_info.samplers[i].firstUsePc = std::min(m_info.samplers[i].firstUsePc, pc);
                 return i;
             }
@@ -4090,7 +4090,7 @@ private:
         if (m_info.samplers.size() >= ShaderInfo::MaxSamplers) {
             return std::numeric_limits<std::uint32_t>::max();
         }
-        m_info.samplers.push_back({source, pc});
+        m_info.samplers.push_back({.source = source, .firstUsePc = pc, .depthCompare = depthCompare});
         return static_cast<std::uint32_t>(m_info.samplers.size() - 1);
     }
 
@@ -4243,7 +4243,7 @@ private:
                     m_directSamplerWords.emplace(samplerHandle, std::vector<IrValue*>(local.dwords.begin(), local.dwords.begin() + 4));
                 }
             }
-            sampler = AddSampler(samplerSource, flags.pc);
+            sampler = AddSampler(samplerSource, flags.pc, samplerColumn == nullptr && m_info.images[resource].depthCompare);
             if (sampler == std::numeric_limits<std::uint32_t>::max()) {
                 fail("sampler resource limit exceeded");
             }
