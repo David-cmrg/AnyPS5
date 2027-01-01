@@ -5356,6 +5356,41 @@ void RunForcedDegammaTests(AgcDriver::VulkanDevice& device) {
     std::puts("image table: a sampler that forces degamma decodes a UNORM entry as sRGB");
 }
 
+void RunSkippedDegammaTests(AgcDriver::VulkanDevice& device) {
+    constexpr std::uint32_t Format8888Srgb = 130;
+    constexpr std::uint32_t SkipDegamma = 1u << 31u;
+    constexpr std::uint32_t ForceDegamma = 1u << 20u;
+    alignas(256) static std::array<std::uint32_t, Width * Height> texels{};
+    for (std::uint32_t texel = 0; texel < texels.size(); ++texel) texels[texel] = ((texel * 37u) & 0xffu) | (((texel * 91u + 13u) & 0xffu) << 8u) | (((255u - texel * 29u) & 0xffu) << 16u) | (((texel * 53u) & 0xffu) << 24u);
+    const auto srgbImage = Image(texels.data(), Format8888Srgb);
+    const auto unormImage = Image(texels.data(), Format8888UNorm);
+    Keys = {};
+    const auto runTable = [&](const std::array<std::uint32_t, 4>& sampler, const std::array<std::uint32_t, 4>& image) {
+        SetRecord(0, PointClamp, image);
+        auto outcome = RunDirectCode(device, TableDirectSamplerCode, sampler, image);
+        Require(!Faulted(outcome) && outcome.bindlessHeap == BindlessHeap() && (outcome.bindlessHeap || outcome.sampledTableBinding), "image table: a skipped degamma case did not sample through the requested table path:\n" + outcome.log);
+        return Group(outcome, 0);
+    };
+    for (const auto& base : {PointClamp, LinearWrap}) {
+        const std::string filter = base == PointClamp ? "point" : "linear";
+        auto skipped = base;
+        skipped[0] |= SkipDegamma;
+        auto both = skipped;
+        both[0] |= ForceDegamma;
+        const auto decoded = runTable(base, srgbImage);
+        const auto encoded = runTable(base, unormImage);
+        Require(decoded != encoded, "image table: " + filter + " sampling reads the same values from the sRGB and the UNORM entry");
+        Require(decoded == Group(RunDirect(device, base, srgbImage), 0), "image table: " + filter + " sampling of an sRGB entry differs from the direct binding of the same words");
+        Require(runTable(skipped, srgbImage) == encoded, "image table: " + filter + " sampling of an sRGB entry with SKIP_DEGAMMA does not read the encoded values");
+        Require(Group(RunDirect(device, skipped, srgbImage), 0) == encoded, "image table: " + filter + " sampling of the direct sRGB image with SKIP_DEGAMMA does not read the encoded values");
+        Require(runTable(skipped, unormImage) == encoded, "image table: " + filter + " sampling of a UNORM entry changes with SKIP_DEGAMMA");
+        Require(runTable(both, srgbImage) == decoded, "image table: " + filter + " sampling of an sRGB entry with FORCE_DEGAMMA and SKIP_DEGAMMA does not decode");
+        Require(runTable(base, srgbImage) == decoded, "image table: " + filter + " sampling of an sRGB entry stays encoded after a SKIP_DEGAMMA sampler");
+    }
+    SetClassRecords();
+    std::puts("image table: a sampler that skips degamma reads the encoded values of an sRGB entry");
+}
+
 void RunPackedGatherTableSamplerTests(AgcDriver::VulkanDevice& device) {
     constexpr std::uint32_t Format8888UNorm = 56;
     alignas(256) static std::array<std::uint32_t, Width * Height> texels{};
@@ -6168,6 +6203,7 @@ int main(int argc, char** argv) {
             RunSelectedRecordTests(*device);
             RunModeTests(*device);
             RunForcedDegammaTests(*device);
+            RunSkippedDegammaTests(*device);
             RunPackedGatherTableSamplerTests(*device);
             if (BindlessHeap()) Require(device->BindlessService() != nullptr && device->BindlessService()->Totals().entries != 0u, "image table: the bindless run put no entry into the texture service");
         }

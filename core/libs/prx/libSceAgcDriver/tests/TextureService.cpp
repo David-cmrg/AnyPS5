@@ -6314,13 +6314,14 @@ void driverTests(const Device& device) {
         auto disableDegamma = normal;
         disableDegamma[0] |= 1u << 31u;
         const auto disabledKey = Abi::MakeKey(srgbDescriptor, Interface, Abi::DirectSamplerClass, disableDegamma);
-        bool refused = false;
-        try {
-            static_cast<void>(resolver.Commit(resolver.Prepare(disabledKey)));
-        } catch (const std::exception& error) {
-            refused = std::string_view(error.what()).find("disables degamma with an sRGB texture") != std::string_view::npos;
-        }
-        Require(refused, "the sRGB heap entry accepted a sampler that disables degamma");
+        const auto skipped = resolver.Commit(resolver.Prepare(disabledKey));
+        const auto skippedTexture = std::static_pointer_cast<AgcDriver::Graphics::Texture>(skipped.owner);
+        Require(skippedTexture != nullptr && skippedTexture->HasUnormView() && skipped.view == skippedTexture->SampledGammaView(false, false, false) && skipped.view != skippedTexture->View(),
+            "the skip-degamma sampler did not resolve to the sRGB texture's UNORM view");
+        auto bothBits = disableDegamma;
+        bothBits[0] |= 1u << 20u;
+        const auto decoded = resolver.Commit(resolver.Prepare(Abi::MakeKey(srgbDescriptor, Interface, Abi::DirectSamplerClass, bothBits)));
+        Require(decoded.view == std::static_pointer_cast<AgcDriver::Graphics::Texture>(decoded.owner)->View(), "a sampler that both forces and skips degamma did not keep the sRGB texture's own view");
         const auto srgb = resolve(forceDegamma);
         const auto texture = std::static_pointer_cast<AgcDriver::Graphics::Texture>(srgb.owner);
         Require(texture != nullptr && texture->HasSrgbView(), "the test image has no sRGB view");

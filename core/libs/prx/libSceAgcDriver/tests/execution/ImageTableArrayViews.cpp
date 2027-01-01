@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -19,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -39,10 +41,12 @@ constexpr std::uint32_t Stride = 48;
 constexpr std::uint32_t Records = 48;
 constexpr std::uint32_t Lanes = 64;
 constexpr std::uint32_t Format32Float = 22;
+constexpr std::uint32_t Format8888Srgb = 130;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::size_t TexturesOffset = 65536;
 constexpr std::size_t BlockBytes = TexturesOffset + 2 * 65536;
 constexpr std::uint32_t Type2DArray = 13;
+constexpr std::size_t UnimportableBytes = BlockBytes - 256;
 
 alignas(256) std::array<std::uint32_t, Records> Keys{};
 alignas(256) std::array<std::uint32_t, Records> ArrayKeys{};
@@ -56,6 +60,22 @@ alignas(256) constexpr std::array<std::uint32_t, 40> TableCode{
     0x7e0402ffu, 0x3e000000u, 0x7e060280u, 0xf09c0f08u, 0x01090401u, 0xf09c0f28u, 0x018d0a01u, 0x7e120202u,
     0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xe0781400u, 0x80070a08u, 0xbf810000u,
 };
+
+alignas(256) constexpr std::array<std::uint32_t, 46> TwoTablesCode{
+    0xf4081000u, 0xfa000040u, 0xf4081100u, 0xfa000050u, 0xf4081200u, 0xfa000060u, 0xf4080100u, 0xfa000000u,
+    0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080300u, 0xfa000030u, 0x8f108202u, 0xf4200444u,
+    0x20000000u, 0x9312b011u, 0xf4300802u, 0x24000000u, 0xf4200506u, 0x20000000u, 0x9315b014u, 0xf4300c24u,
+    0x2a000000u, 0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu, 0x3c800000u, 0x7e0402ffu, 0x3e000000u,
+    0x7e060280u, 0xf09c0f08u, 0x02090401u, 0xf09c0f28u, 0x022d0a01u, 0x7e120202u, 0x34101286u, 0x4a101100u,
+    0x34101084u, 0xe0781000u, 0x80070408u, 0xe0781400u, 0x80070a08u, 0xbf810000u,
+};
+
+constexpr auto TwoFlatTablesCodeWords = [] {
+    auto code = TwoTablesCode;
+    code[35] = 0xf09c0f08u;
+    return code;
+}();
+alignas(256) constexpr std::array<std::uint32_t, 46> TwoFlatTablesCode = TwoFlatTablesCodeWords;
 
 alignas(256) constexpr std::array<std::uint32_t, 41> ResinfoArrayCode{
     0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080300u, 0xfa000030u,
@@ -178,7 +198,7 @@ void Fill(float* texels, float bias) {
 ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const GuestBlock& table, std::span<const std::uint32_t> code = std::span<const std::uint32_t>(TableCode)) {
     const auto srtAddress = AddressOf(Srt.data());
     const std::array<std::uint32_t, 2> userData{static_cast<std::uint32_t>(srtAddress), static_cast<std::uint32_t>(srtAddress >> 32u)};
-    const std::span<const std::uint32_t> words(table.Table(), Records * Stride / 4u);
+    const std::span<const std::uint32_t> words(table.Table(), 2u * Records * Stride / 4u);
     const std::array<ShaderRecompiler::MemoryRegion, 5> memory{{
         {AddressOf(code.data()), std::as_bytes(code)},
         {srtAddress, std::as_bytes(std::span(Srt))},
@@ -320,6 +340,62 @@ void RunLoadArray(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     Require(rows.array == Row(block.Texels(5)), "image table array views: a 2D array entry's texel load read the wrong texels");
 }
 
+void RunSkippedDegamma(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    const bool imported = AgcDriver::Graphics::HostImportCovers(device.graphicsContext(), AddressOf(block.Texels(0)), TextureBytes);
+    const std::string memory = imported ? " in imported memory" : "";
+    constexpr std::uint32_t SkipDegamma = 1u << 31u;
+    constexpr std::uint32_t Narrow = Wide / 2u;
+    const auto byteOf = [](std::uint32_t texel) { return (texel * 3u + 5u) & 0xffu; };
+    const auto setSrgb = [&](std::uint32_t record, std::uint32_t texture, std::uint32_t type, std::uint32_t width) {
+        SetRecord(block, record, block.Texels(texture), type);
+        auto* image = block.Table() + record * (Stride / 4u) + 4u;
+        image[1] = (image[1] & 0xffu) | (Format8888Srgb << 20u) | (((width - 1u) & 3u) << 30u);
+        image[2] = (image[2] & ~0xfffu) | ((width - 1u) >> 2u);
+    };
+    const auto check = [&](std::span<const std::uint32_t> row, bool decoded, std::uint32_t width, const std::string& what) {
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+            const auto encoded = static_cast<float>(byteOf(lane * width / Lanes)) / 255.0f;
+            const auto expected = !decoded ? encoded : encoded <= 0.04045f ? encoded / 12.92f : std::pow((encoded + 0.055f) / 1.055f, 2.4f);
+            const auto read = std::bit_cast<float>(row[lane]);
+            Require(std::abs(read - expected) < 0.002f, "image table array views: " + what + " read " + std::to_string(read) + " in lane " + std::to_string(lane) + ", expected " + std::to_string(expected));
+        }
+    };
+    struct Case {
+        bool array;
+        bool firstSkips;
+        bool secondSkips;
+        std::uint32_t texture;
+        const char* name;
+    };
+    for (const auto& test : {
+             Case{true, false, true, 6, "a 2D array entry sampled with SKIP_DEGAMMA beside a decoded 2D entry of the surface"},
+             Case{true, true, false, 7, "a decoded 2D array entry beside a 2D entry of the surface sampled with SKIP_DEGAMMA"},
+             Case{false, false, true, 8, "a narrow variant sampled with SKIP_DEGAMMA beside a decoded wide one"},
+             Case{false, true, false, 9, "a decoded narrow variant beside a wide one sampled with SKIP_DEGAMMA"}}) {
+        Prepare(block, 0, 0);
+        std::fill_n(block.Table(), 2u * Records * Stride / 4u, 0u);
+        auto* texels = reinterpret_cast<std::uint32_t*>(block.Texels(test.texture));
+        for (std::uint32_t texel = 0; texel < Wide * Height; ++texel) texels[texel] = byteOf(texel) * 0x01010101u;
+        setSrgb(0, test.texture, Type2D, Wide);
+        setSrgb(Records, test.texture, test.array ? Type2DArray : Type2D, test.array ? Wide : Narrow);
+        for (std::uint32_t slot = 0; slot < 2; ++slot) {
+            auto sampler = PointClamp;
+            if (slot == 0 ? test.firstSkips : test.secondSkips) sampler[0] |= SkipDegamma;
+            std::copy(sampler.begin(), sampler.end(), Srt.begin() + 16 + slot * 4u);
+        }
+        const auto second = Buffer(block.Table() + Records * Stride / 4u, Records * Stride);
+        std::copy(second.begin(), second.end(), Srt.begin() + 24);
+        const auto& code = test.array ? TwoTablesCode : TwoFlatTablesCode;
+        const auto result = Compile(device, block, code);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        for (int dispatch = 0; dispatch < 3; ++dispatch) {
+            const auto rows = Dispatch(device, result, 0, 0, code.data());
+            check(rows.flat, !test.firstSkips, Wide, std::string("the first entry of ") + test.name + memory);
+            check(rows.array, !test.secondSkips, test.array || test.firstSkips || imported ? Wide : Narrow, std::string("the second entry of ") + test.name + memory);
+        }
+    }
+}
+
 void Store(AgcDriver::VulkanDevice& device, const GuestBlock& block, std::uint32_t texture) {
     std::vector<std::uint32_t> userData(16, 0u);
     const auto image = Image(block.Texels(texture), Type2D);
@@ -386,6 +462,7 @@ void RunSharedReuse(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
 int main() {
     try {
         GuestBlock block;
+        GuestBlock unimportable(UnimportableBytes);
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         RunShared(*device, block);
@@ -395,6 +472,8 @@ int main() {
         RunLoadArray(*device, block);
         RunResinfoArray(*device, block);
         RunSharedReuse(*device, block);
+        RunSkippedDegamma(*device, block);
+        RunSkippedDegamma(*device, unimportable);
         std::puts("image table array view tests passed");
         return 0;
     } catch (const std::exception& error) {

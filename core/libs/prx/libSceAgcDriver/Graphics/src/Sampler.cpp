@@ -339,14 +339,18 @@ namespace AgcDriver::Graphics {
         return true;
     }
 
-    void RequireDisablesDegammaOn(std::uint32_t guestFormat, std::uint64_t samplerMask, std::span<const std::shared_ptr<Sampler>> samplers) {
-        if (!IsSrgbTextureFormat(guestFormat)) return;
+    bool AnyDisablesDegammaOn(std::uint32_t guestFormat, std::uint64_t samplerMask, std::span<const std::shared_ptr<Sampler>> samplers) {
+        if (!IsSrgbTextureFormat(guestFormat)) return false;
         for (auto mask = samplerMask; mask != 0u; mask &= mask - 1u) {
             const auto element = static_cast<std::uint32_t>(std::countr_zero(mask));
-            if (element < samplers.size() && samplers[element]->DisablesDegamma()) {
-                Require(false, "guest sampler descriptor disables degamma with an sRGB texture, which is not implemented");
-            }
+            if (element < samplers.size() && samplers[element]->DisablesDegamma()) return true;
         }
+        return false;
+    }
+
+    void RequireDisablesDegammaOn(std::uint32_t guestFormat, std::uint64_t samplerMask, std::span<const std::shared_ptr<Sampler>> samplers) {
+        if (!AnyDisablesDegammaOn(guestFormat, samplerMask, samplers)) return;
+        static_cast<void>(DisablesDegammaOn(guestFormat, samplerMask, samplers));
     }
 
 }

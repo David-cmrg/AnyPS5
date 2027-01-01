@@ -23,6 +23,7 @@
 #include <array>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
@@ -50,6 +51,7 @@ constexpr std::uint32_t Viewed = 32;
 constexpr std::uint32_t EntryLimit = 4;
 constexpr std::uint32_t Lanes = 64;
 constexpr std::uint32_t Format32Float = 22;
+constexpr std::uint32_t Format8888Srgb = 130;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::size_t TexturesOffset = 65536;
 constexpr std::size_t BlockBytes = TexturesOffset + 2 * 65536;
@@ -73,6 +75,13 @@ alignas(256) constexpr std::array<std::uint32_t, 28> TableCode{
     0x20000000u, 0x9312b011u, 0xf42c0802u, 0x24000000u, 0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu,
     0x3c800000u, 0x7e0402ffu, 0x3e000000u, 0xf09c8f08u, 0x01090401u, 0x7e120202u, 0x34101286u, 0x4a101100u,
     0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 30> TableDirectSamplerCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080800u, 0xfa000030u,
+    0x8f108202u, 0xf4200444u, 0x20000000u, 0x9312b011u, 0xf4280902u, 0x24000010u, 0x360200bfu, 0x7e020d01u,
+    0x060202f0u, 0x100202ffu, 0x3c800000u, 0x7e0402ffu, 0x3e000000u, 0xf09c8f08u, 0x01090401u, 0x7e120202u,
+    0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
 };
 
 alignas(256) constexpr std::array<std::uint32_t, 7> StoreCode{
@@ -164,14 +173,18 @@ void SetRecord(const GuestBlock& block, std::uint32_t record, std::uint32_t text
     std::copy(image.begin(), image.end(), words + 4);
 }
 
+void SetSrgb(const GuestBlock& block, std::uint32_t record) {
+    auto& format = block.Table()[record * (Stride / 4u) + 5u];
+    format = (format & ~(0x1ffu << 20u)) | (Format8888Srgb << 20u);
+}
+
 void Fill(const GuestBlock& block, std::uint32_t texture, float bias) {
     for (std::uint32_t texel = 0; texel < Width * Height; ++texel) block.Texels(texture)[texel] = bias + static_cast<float>(texture) * 100.0f + static_cast<float>(texel);
 }
 
-ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const GuestBlock& block, const std::uint32_t* srt = Srt.data(), const std::uint32_t* keys = Keys.data(), std::uint32_t entries = Records) {
+ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const GuestBlock& block, const std::uint32_t* srt = Srt.data(), const std::uint32_t* keys = Keys.data(), std::uint32_t entries = Records, std::span<const std::uint32_t> code = TableCode) {
     const auto srtAddress = AddressOf(srt);
     const std::array<std::uint32_t, 2> userData{static_cast<std::uint32_t>(srtAddress), static_cast<std::uint32_t>(srtAddress >> 32u)};
-    const std::span<const std::uint32_t> code(TableCode);
     const std::span<const std::uint32_t> table(block.Table(), entries * Stride / 4u);
     const std::array<ShaderRecompiler::MemoryRegion, 4> memory{{
         {AddressOf(code.data()), std::as_bytes(code)},
@@ -403,7 +416,7 @@ bool RunEntryMemo(AgcDriver::VulkanDevice& device, const GuestBlock& block, cons
     return true;
 }
 
-bool RunReusedTableRecords(AgcDriver::VulkanDevice& device, const GuestBlock& block, const GuestBlock& plain) {
+bool RunReusedTableRecords(AgcDriver::VulkanDevice& device, const GuestBlock& block, const GuestBlock& plain, bool skippedDegamma) {
     using AgcDriver::Graphics::ShaderResources;
     const bool extended = std::getenv("APS5_NO_EXTENDED_FAST_PROOFS") == nullptr;
     const auto& context = device.graphicsContext();
@@ -419,6 +432,7 @@ bool RunReusedTableRecords(AgcDriver::VulkanDevice& device, const GuestBlock& bl
     for (std::uint32_t texture = 0; texture < Records; ++texture) {
         Fill(plain, texture, 0.625f);
         SetRecord(block, texture, texture, &plain);
+        if (skippedDegamma) SetSrgb(block, texture);
     }
     for (std::uint32_t key = 0; key < Records; ++key) keys[key] = key;
     const auto table = Buffer(block.Table(), Records * Stride);
@@ -427,10 +441,13 @@ bool RunReusedTableRecords(AgcDriver::VulkanDevice& device, const GuestBlock& bl
     std::copy(keyView.begin(), keyView.end(), srt + 4);
     const auto firstView = Buffer(firstOutput, static_cast<std::uint32_t>(sizeof(Output)));
     std::copy(firstView.begin(), firstView.end(), srt + 8);
-    const auto first = Compile(device, block, srt, keys);
+    std::copy(PointClamp.begin(), PointClamp.end(), srt + 12);
+    srt[12] |= 1u << 31u;
+    const std::span<const std::uint32_t> code = skippedDegamma ? std::span<const std::uint32_t>(TableDirectSamplerCode) : std::span<const std::uint32_t>(TableCode);
+    const auto first = Compile(device, block, srt, keys, Records, code);
     const auto secondView = Buffer(secondOutput, static_cast<std::uint32_t>(sizeof(Output)));
     std::copy(secondView.begin(), secondView.end(), srt + 8);
-    const auto second = Compile(device, block, srt, keys);
+    const auto second = Compile(device, block, srt, keys, Records, code);
     AgcDriver::GuestMemory::BumpCollectEpoch();
     const AgcDriver::Graphics::CompiledShader firstShader{ShaderStage::Compute, &first, 0};
     const AgcDriver::Graphics::CompiledShader secondShader{ShaderStage::Compute, &second, 0};
@@ -441,6 +458,9 @@ bool RunReusedTableRecords(AgcDriver::VulkanDevice& device, const GuestBlock& bl
     const auto built = Since(before);
     Require(built.resolved == 1u && built.reused == 1u, "image table reuse records: the second build did not reuse the first one's table (" + std::to_string(built.reused) + " reused and " + std::to_string(built.resolved) + " resolved tables)");
     Require(firstResources->Reusable() && secondResources->Reusable(), "image table reuse records: the builds over the table are not reusable");
+    if (skippedDegamma) {
+        for (const auto& resources : {firstResources, secondResources}) Require(resources->SampledTextures().size() == Records && std::ranges::all_of(resources->SampledTextures(), &AgcDriver::Graphics::Texture::HasUnormView), "image table reuse records: an sRGB entry with SKIP_DEGAMMA was not bound through a UNORM view");
+    }
     ShaderResources::ProofReport report{};
     Require(secondResources->Revalidate(secondShader, &report), "image table reuse records: the build over the reused table did not prove current");
     if (extended) Require(report.path == ShaderResources::ProofPath::Fast, "image table reuse records: the build over the reused table took the full walk instead of the fast proof");
@@ -955,6 +975,50 @@ bool RunSharedTable(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     return true;
 }
 
+bool RunSkippedDegamma(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    const auto& context = device.graphicsContext();
+    if (!AgcDriver::GuestMemory::WriteWatched() || AgcDriver::Graphics::HostImportCovers(context, AddressOf(block.Texels(0)), TextureBytes)) return false;
+    const auto byteOf = [](std::uint32_t texture, std::uint32_t texel) { return (texture * 31u + texel * 7u) & 0xffu; };
+    for (std::uint32_t texture = 0; texture < Records; ++texture) {
+        auto* texels = reinterpret_cast<std::uint32_t*>(block.Texels(texture));
+        for (std::uint32_t texel = 0; texel < Width * Height; ++texel) texels[texel] = byteOf(texture, texel) * 0x01010101u;
+        SetRecord(block, texture, texture);
+        SetSrgb(block, texture);
+    }
+    SetTableInputs(block, Records, Keys.data());
+    const auto compile = [&](std::uint32_t degamma) {
+        auto sampler = PointClamp;
+        sampler[0] |= degamma;
+        std::copy(sampler.begin(), sampler.end(), Srt.begin() + 12);
+        return Compile(device, block, Srt.data(), Keys.data(), Records, TableDirectSamplerCode);
+    };
+    const auto requireRow = [&](const ShaderRecompiler::RecompileResult& program, std::uint32_t texture, bool decoded, const std::string& what) {
+        const auto row = Dispatch(device, program, texture);
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+            const auto encoded = static_cast<float>(byteOf(texture, lane)) / 255.0f;
+            const auto expected = !decoded ? encoded : encoded <= 0.04045f ? encoded / 12.92f : std::pow((encoded + 0.055f) / 1.055f, 2.4f);
+            const auto read = std::bit_cast<float>(row[lane]);
+            Require(std::abs(read - expected) < 0.002f, "image table reuse: " + what + " read " + std::to_string(read) + " in lane " + std::to_string(lane) + ", expected " + std::to_string(expected));
+        }
+    };
+    const auto plain = compile(0u);
+    const auto skipped = compile(1u << 31u);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    auto before = AgcDriver::Graphics::ImageTableReuses();
+    requireRow(plain, 3, true, "an sRGB table entry");
+    Expect(before, 0, 1, "the first use of the sRGB table");
+    requireRow(plain, 4, true, "a second sRGB table entry");
+    Expect(before, 1, 1, "the second use of the sRGB table");
+    before = AgcDriver::Graphics::ImageTableReuses();
+    requireRow(skipped, 3, false, "an sRGB table entry with SKIP_DEGAMMA");
+    Expect(before, 0, 1, "a SKIP_DEGAMMA sampler over a table whose images have no UNORM view");
+    requireRow(skipped, 5, false, "a second sRGB table entry with SKIP_DEGAMMA");
+    Expect(before, 1, 1, "the second SKIP_DEGAMMA use of the table");
+    requireRow(plain, 5, true, "an sRGB table entry after SKIP_DEGAMMA");
+    Expect(before, 2, 1, "an ordinary sampler over a table whose images have UNORM views");
+    return true;
+}
+
 void RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& block, const GuestBlock& stores) {
     for (std::uint32_t texture = 0; texture < Records; ++texture) {
         Fill(block, texture, 0.25f);
@@ -1087,6 +1151,13 @@ int main(int argc, char** argv) {
             std::puts("image table reuse: the shared table test passed");
             return 0;
         }
+        if (selected == "--skipped-degamma") {
+            GuestBlock block(UnimportableBytes);
+            const auto device = OpenVulkanTestDevice();
+            if (!device || !RunSkippedDegamma(*device, block)) return VulkanTestSkipped;
+            std::puts("image table reuse: the skipped degamma test passed");
+            return 0;
+        }
         if (selected == "--retiring-table-lookup") {
             GuestBlock block(UnimportableBytes);
             const auto device = OpenVulkanTestDevice();
@@ -1135,12 +1206,12 @@ int main(int argc, char** argv) {
             std::puts("image table entry memo tests passed");
             return 0;
         }
-        if (argc > 1 && std::string(argv[1]) == "records") {
+        if (selected == "records" || selected == "records-skipped-degamma") {
             GuestBlock shared;
             GuestBlock plain;
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
-            if (!RunReusedTableRecords(*device, shared, plain)) return VulkanTestSkipped;
+            if (!RunReusedTableRecords(*device, shared, plain, selected == "records-skipped-degamma")) return VulkanTestSkipped;
             std::puts("image table reuse record tests passed");
             return 0;
         }

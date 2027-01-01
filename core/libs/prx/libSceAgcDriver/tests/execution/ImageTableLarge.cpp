@@ -20,6 +20,7 @@
 #include <array>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -59,6 +60,13 @@ alignas(256) constexpr std::array<std::uint32_t, 28> TableCode{
     0x20000000u, 0x9312b011u, 0xf42c0802u, 0x24000000u, 0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu,
     0x3c800000u, 0x7e0402ffu, 0x3c000000u, 0xf09c8f08u, 0x01090401u, 0x7e120202u, 0x34101286u, 0x4a101100u,
     0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 30> DirectSamplerCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080800u, 0xfa000030u,
+    0x8f108202u, 0xf4200444u, 0x20000000u, 0x9312b011u, 0xf4280902u, 0x24000010u, 0x360200bfu, 0x7e020d01u,
+    0x060202f0u, 0x100202ffu, 0x3c800000u, 0x7e0402ffu, 0x3c000000u, 0xf09c8f08u, 0x01090401u, 0x7e120202u,
+    0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
 };
 
 constexpr std::array<std::uint32_t, 4> PointClamp{0x92u, (4u * 256u) << 12u, 0u, 0u};
@@ -168,10 +176,9 @@ void Fill(const GuestBlock& block, std::uint32_t texture, float bias) {
     for (std::uint32_t texel = 0; texel < Width * Height; ++texel) block.Texels(texture)[texel] = bias + static_cast<float>(texture) * 100.0f + static_cast<float>(texel);
 }
 
-ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const GuestBlock& block, std::span<const std::uint32_t> code = TableCode) {
     const auto srtAddress = AddressOf(Srt.data());
     const std::array<std::uint32_t, 2> userData{static_cast<std::uint32_t>(srtAddress), static_cast<std::uint32_t>(srtAddress >> 32u)};
-    const std::span<const std::uint32_t> code(TableCode);
     const std::span<const std::uint32_t> table(block.Table(), static_cast<std::size_t>(Records) * Stride / 4u);
     const std::array<ShaderRecompiler::MemoryRegion, 4> memory{{
         {AddressOf(code.data()), std::as_bytes(code)},
@@ -192,11 +199,11 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const
     return result;
 }
 
-std::vector<std::uint32_t> Dispatch(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result, std::uint32_t record, double& milliseconds) {
+std::vector<std::uint32_t> Dispatch(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result, std::uint32_t record, double& milliseconds, std::span<const std::uint32_t> code = TableCode) {
     Keys[0] = record;
     std::fill(Output.begin(), Output.end(), 0xdeadbeefu);
     const auto start = std::chrono::steady_clock::now();
-    device.Dispatch(result, 1, 1, 1, {}, AddressOf(TableCode.data()));
+    device.Dispatch(result, 1, 1, 1, {}, AddressOf(code.data()));
     device.WaitIdle();
     milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     std::vector<std::uint32_t> red(Lanes);
@@ -290,6 +297,52 @@ void Run(AgcDriver::VulkanDevice& device, bool parallel, bool loose, bool skip) 
     Sample(device, changed, 47, block.Texels(47), "the other written entry");
 }
 
+void RunSkippedDegamma(AgcDriver::VulkanDevice& device) {
+    constexpr std::uint32_t Format8888Srgb = 130;
+    AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoParallelTableCompare, false);
+    AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoTableCompareSkip, false);
+    GuestBlock block(true);
+    static_cast<void>(SetUpTable(device, block));
+    const auto byteOf = [](std::uint32_t texture, std::uint32_t texel) { return (texture * 31u + texel * 7u) & 0xffu; };
+    for (std::uint32_t texture = 0; texture < Records; ++texture) {
+        auto* texels = reinterpret_cast<std::uint32_t*>(block.Texels(texture));
+        for (std::uint32_t texel = 0; texel < Width * Height; ++texel) texels[texel] = byteOf(texture, texel) * 0x01010101u;
+        auto& format = block.Table()[static_cast<std::size_t>(texture) * (Stride / 4u) + 5u];
+        format = (format & ~(0x1ffu << 20u)) | (Format8888Srgb << 20u);
+    }
+    const auto compile = [&](std::uint32_t degamma) {
+        auto sampler = PointClamp;
+        sampler[0] |= degamma;
+        std::copy(sampler.begin(), sampler.end(), Srt.begin() + 12);
+        return Compile(device, block, DirectSamplerCode);
+    };
+    const auto plain = compile(0u);
+    const auto skipped = compile(1u << 31u);
+    const auto sample = [&](const ShaderRecompiler::RecompileResult& program, std::uint32_t record, bool decoded, const std::string& what) {
+        const auto before = AgcDriver::Graphics::ImageTableReuses().lookupsSkipped;
+        double milliseconds = 0.0;
+        const auto red = Dispatch(device, program, record, milliseconds, DirectSamplerCode);
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+            const auto encoded = static_cast<float>(byteOf(record, lane % Width)) / 255.0f;
+            const auto expected = !decoded ? encoded : encoded <= 0.04045f ? encoded / 12.92f : std::pow((encoded + 0.055f) / 1.055f, 2.4f);
+            const auto read = std::bit_cast<float>(red[lane]);
+            Require(std::abs(read - expected) < 0.002f, "image table large: " + what + " read " + std::to_string(read) + " in lane " + std::to_string(lane) + ", expected " + std::to_string(expected));
+        }
+        return AgcDriver::Graphics::ImageTableReuses().lookupsSkipped - before;
+    };
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    sample(plain, 5, true, "the first dispatch over an sRGB table");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    sample(plain, 9, true, "the sRGB table in the next epoch");
+    Require(sample(plain, 11, true, "the sRGB table in the same epoch") != 0u, "image table large: the reused sRGB table did not skip the lookups its compares proved");
+    sample(skipped, 11, false, "the sRGB table with SKIP_DEGAMMA in the same epoch");
+    sample(skipped, 13, false, "the sRGB table with SKIP_DEGAMMA once more");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    sample(skipped, 15, false, "the sRGB table with SKIP_DEGAMMA in the next epoch");
+    Require(sample(skipped, 17, false, "the sRGB table with SKIP_DEGAMMA again in that epoch") != 0u, "image table large: the sRGB table reused with SKIP_DEGAMMA did not skip the lookups its compares proved");
+    sample(plain, 17, true, "the sRGB table without SKIP_DEGAMMA afterwards");
+}
+
 Step SampleOnQueue(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result, std::uint32_t record, const float* expected, const std::string& what) {
     Step step{};
     std::exception_ptr failure;
@@ -365,6 +418,7 @@ int main(int argc, char** argv) {
         }
         RunMixed(*device, true);
         RunMixed(*device, false);
+        RunSkippedDegamma(*device);
         AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoParallelTableCompare, false);
         AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoTableCompareSkip, false);
         std::puts("image table large tests passed");

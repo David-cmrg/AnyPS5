@@ -302,7 +302,10 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
     const auto state = std::static_pointer_cast<Prepared>(prepared.state);
     const auto lookupSerial = LookupSerial();
     const auto keyGeneration = SettledKeyGeneration(context, *state);
-    auto texture = CachedTableTexture(context, state->words, state->resource, state->guestBytes, state->depthCompare);
+    const bool directSrgb = state->samplerClass == Heap::DirectSamplerClass && IsSrgbTextureFormat(state->resource.format);
+    const auto degamma = directSrgb ? DecodeSamplerResource(state->sampler, false, true, false) : GuestSamplerResource{};
+    const bool skippedSrgb = degamma.disableDegamma && !degamma.forceDegamma;
+    auto texture = CachedTableTexture(context, state->words, state->resource, state->guestBytes, state->depthCompare, skippedSrgb);
     Require(texture != nullptr, "the texture cache returned no texture for a bindless entry");
     BindlessResolution resolution;
     resolution.view = state->firstLayer ? texture->FirstLayerView() : texture->View();
@@ -342,13 +345,16 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
         Require(!SingleLevelSamplerWords(state->sampler, true, false).has_value(), AnisoOverrideRefusal);
         std::shared_ptr<Sampler> sampler = context.samplerCache != nullptr ? context.samplerCache->Get(context, state->sampler, state->depthCompare, false, true, integerBorder) : std::make_shared<Sampler>(context, descriptor);
         const std::array<std::shared_ptr<Sampler>, 1> paired{sampler};
-        RequireDisablesDegammaOn(state->resource.format, 1u, paired);
         const bool forcedSrgb = ForcesDegammaOn(state->resource.format, 1u, paired);
         if (forcedSrgb) {
             if (!texture->HasSrgbView()) throw BindlessKeyRefusal("a direct bindless sampler that forces sRGB decoding needs an sRGB texture view");
             resolution.view = texture->SrgbView(state->firstLayer, false);
         }
-        const auto format = forcedSrgb ? SrgbTwinFormat(context, texture->ViewFormat()) : texture->ViewFormat();
+        if (skippedSrgb) {
+            if (!texture->HasUnormView()) throw BindlessKeyRefusal("a direct bindless sampler that skips sRGB decoding needs a UNORM texture view");
+            resolution.view = texture->SampledGammaView(state->firstLayer, false, false);
+        }
+        const auto format = forcedSrgb || skippedSrgb ? SrgbTwinFormat(context, texture->ViewFormat(), skippedSrgb) : texture->ViewFormat();
         RequireFilterMinmax(context, format, 1u, paired);
         RequireBorderSwizzle(state->resource.bcSwizzle, 1u, paired);
         resolution.sampler = sampler->Handle();

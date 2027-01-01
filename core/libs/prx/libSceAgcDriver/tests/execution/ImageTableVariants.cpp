@@ -60,6 +60,7 @@ constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t Type2DArray = 13;
 constexpr std::size_t TexturesOffset = 65536;
 constexpr std::size_t BlockBytes = TexturesOffset + 4 * 65536;
+constexpr std::size_t UnimportableBytes = BlockBytes - 256;
 constexpr std::uint32_t Largest = 60;
 constexpr std::uint32_t Written = 61;
 constexpr std::uint32_t Depth = 62;
@@ -178,7 +179,7 @@ private:
 
 class GuestBlock {
 public:
-    GuestBlock() {
+    explicit GuestBlock(std::size_t registered = BlockBytes) {
 #ifdef _WIN32
         block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(ReservedBytes, 65536));
         if (block != nullptr) GuestArena::GuestArenaCommit_nid_postfix(block, BlockBytes, PAGE_READWRITE, BlockBytes);
@@ -200,7 +201,7 @@ public:
         }
 #endif
         Require(block != nullptr, "image table variants: cannot allocate the guest block");
-        GuestAllocations::Mutation().Add(block, BlockBytes, true, true, true);
+        GuestAllocations::Mutation().Add(block, registered, true, true, true);
     }
 
     ~GuestBlock() {
@@ -1040,6 +1041,62 @@ void RunIndexedDraw(AgcDriver::VulkanDevice& device, const GuestBlock& block, Na
     device.WaitIdle();
 }
 
+void RunIndexedSkippedDegamma(AgcDriver::VulkanDevice& device, const GuestBlock& block, bool watched) {
+    constexpr std::uint32_t Format8888Srgb = 130;
+    auto* texels = block.Texels(Written);
+    std::fill_n(reinterpret_cast<std::uint32_t*>(texels), Wide * Height, 0x40404040u);
+    Entries entries{};
+    for (std::size_t entry = 0; entry < entries.size(); ++entry) {
+        const auto image = Image(entry == 0 ? texels : block.Texels(Largest), Wide, Format8888Srgb);
+        std::copy(image.begin(), image.end(), entries[entry].begin());
+    }
+    auto program = TableProgram(entries);
+    program.bindings[1].imageSamplers.assign(entries.size(), 1u);
+    ShaderRecompiler::DescriptorBinding sampler{};
+    sampler.kind = ShaderRecompiler::DescriptorKind::Sampler;
+    sampler.role = ShaderRecompiler::DescriptorRole::GuestSamplers;
+    sampler.binding = static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::Samplers);
+    sampler.count = 1;
+    sampler.guestDescriptor.assign(PointClamp.begin(), PointClamp.end());
+    sampler.guestDescriptor[0] |= 1u << 31u;
+    sampler.samplerDepthCompare.assign(1, false);
+    sampler.samplerUnnormalized.assign(1, false);
+    sampler.samplerIntegerBorder.assign(1, false);
+    program.bindings.push_back(std::move(sampler));
+    const ShaderRecompiler::RecompileResult vertex{};
+    const std::array<CompiledShader, 2> stages{{{ShaderStage::Vertex, &vertex, 0}, {ShaderStage::Fragment, &program, 0}}};
+    if (!watched) AgcDriver::GuestMemory::Unwatch(AddressOf(texels), TextureBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    std::unique_ptr<ShaderResources> resources;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        resources = std::make_unique<ShaderResources>(device.graphicsContext(), stages, AgcDriver::Graphics::ColorTarget{}, 0, 0, 0);
+    }
+    const auto encoded = [&] { return resources->SampledTextures().size() == 2u && std::ranges::all_of(resources->SampledTextures(), &AgcDriver::Graphics::Texture::HasUnormView); };
+    Require(encoded(), "image table variants: the sRGB entries of a draw with SKIP_DEGAMMA were not bound through UNORM views");
+    bool settled = false;
+    for (int round = 0; round < 6 && !settled; ++round) {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        settled = ProvedByIndex(*resources, stages);
+    }
+    Require(settled, "image table variants: the draw set with SKIP_DEGAMMA never took the write index's proof");
+    std::fill_n(reinterpret_cast<std::uint32_t*>(texels), Wide * Height, 0x80808080u);
+    const auto rebound = AgcDriver::Graphics::WriteIndexOutcomesCounted().rebound;
+    {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(resources->Revalidate(stages), "image table variants: the draw set with SKIP_DEGAMMA did not prove current after a CPU write of its surface");
+    }
+    Require(AgcDriver::Graphics::WriteIndexOutcomesCounted().rebound == rebound + 1u, "image table variants: the CPU write of a surface of a draw set with SKIP_DEGAMMA did not rebind its slot, so the test no longer reaches the case");
+    Require(encoded(), "image table variants: the written surface of a draw set with SKIP_DEGAMMA lost its UNORM view");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        resources.reset();
+    }
+    device.WaitIdle();
+}
+
 bool RunZeroKeyRepresentative(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     if (!device.SupportsImageFormat(VK_FORMAT_R32G32B32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
         std::puts("skipped, the device does not support sampling and uploading optimal-tiled R32G32B32_SFLOAT");
@@ -1277,6 +1334,9 @@ int main(int argc, char** argv) {
             RunIndexedDraw(*device, block, NarrowStore::NewBytes);
             RunIndexedDraw(*device, block, NarrowStore::SameBytes);
             RunIndexedDraw(*device, block, NarrowStore::SameBytesAfterWide);
+            GuestBlock unimportable(UnimportableBytes);
+            RunIndexedSkippedDegamma(*device, unimportable, true);
+            RunIndexedSkippedDegamma(*device, unimportable, false);
         } else if (mode == "--pending-copy-tail") {
             if (!RunPendingTail(*device, block)) return VulkanTestSkipped;
         } else if (mode == "--zero-key-representative") {
