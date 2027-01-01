@@ -13,6 +13,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libc/include/PreciseWait.hpp"
+#include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/File/include/ArchivedFile.hpp"
 #include "prx/libkernel/File/include/DirectoryDescriptor.hpp"
 #include "prx/libkernel/File/include/File.hpp"
@@ -194,14 +195,19 @@ std::int64_t NativePwrite(std::int32_t fd, const void* buf, std::size_t nbyte, s
 #ifdef _WIN32
     return NativePositioned_nid_no_patch(fd, const_cast<void*>(buf), nbyte, offset, true);
 #else
-    const auto result = File::PwriteSharedMemory_nid_no_patch(fd, buf, nbyte, offset);
-    if (result != -2) return result;
-    const iovec whole{const_cast<void*>(buf), nbyte};
+    auto result = File::PwriteSharedMemory_nid_no_patch(fd, buf, nbyte, offset);
+    if (result == -2) {
+        const iovec whole{const_cast<void*>(buf), nbyte};
 #ifdef __APPLE__
-    if (const auto appended = File::WritevAtEnd(fd, &whole, 1); appended != -2) return appended;
+        if (const auto appended = File::WritevAtEnd(fd, &whole, 1); appended != -2) return appended;
 #endif
-    const auto parts = File::TransferInParts(fd, &whole, 1, &offset, true);
-    return parts == -2 ? static_cast<std::int64_t>(::pwrite(fd, buf, nbyte, static_cast<off_t>(offset))) : parts;
+        result = File::TransferInParts(fd, &whole, 1, &offset, true);
+        if (result == -2) result = static_cast<std::int64_t>(::pwrite(fd, buf, nbyte, static_cast<off_t>(offset)));
+    }
+#ifdef __linux__
+    ShowFileGrowth_nid_no_patch(fd);
+#endif
+    return result;
 #endif
 }
 

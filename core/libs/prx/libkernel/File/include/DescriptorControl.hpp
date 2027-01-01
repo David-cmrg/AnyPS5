@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBKERNEL_FILE_DESCRIPTORCONTROL_HPP
 #define CORE_LIBS_PRX_LIBKERNEL_FILE_DESCRIPTORCONTROL_HPP
 
+#include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include <cstdint>
 #include <exception>
 #include <memory>
@@ -34,7 +35,11 @@ class WriteSync {
 public:
     explicit WriteSync(int fd) : _fd(fd), _syncs(SyncsWrites(fd)), _exceptions(std::uncaught_exceptions()) {}
     ~WriteSync() noexcept(false) {
-        if (_syncs && std::uncaught_exceptions() == _exceptions) SyncWrites(_fd);
+        if (std::uncaught_exceptions() != _exceptions) return;
+#ifdef __linux__
+        if (_fd >= 0) ShowFileGrowth_nid_no_patch(_fd);
+#endif
+        if (_syncs) SyncWrites(_fd);
     }
 
 private:

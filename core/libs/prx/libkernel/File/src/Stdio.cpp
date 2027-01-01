@@ -1628,6 +1628,9 @@ static int GuestFtruncate(int d, int64_t length, bool watched) {
     if (truncate() != 0) {
         return PosixFailure(SceErrorFromErrno(errno) & 0xffff);
     }
+#ifdef __linux__
+    ShowFileGrowth_nid_no_patch(d);
+#endif
 #endif
     return 0;
 }
@@ -2631,6 +2634,9 @@ static int KernelTruncate(const char* path, std::int64_t length) {
 #endif
         return SceErrorFromErrno(failure);
     }
+#ifdef __linux__
+    ShowFileGrowth_nid_no_patch(AT_FDCWD, target.c_str());
+#endif
     RecordWrittenPath_nid_no_patch(native);
     return 0;
 }

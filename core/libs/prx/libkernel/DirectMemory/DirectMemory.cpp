@@ -32,6 +32,7 @@
 #include <fcntl.h>
 #include <link.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <fstream>
 #include <sstream>
@@ -1021,6 +1022,88 @@ void BackFlexibleMapping(void* mapped, size_t len, int prot) {
     RegisterSharedBacking();
 }
 
+struct FileTail {
+    std::uintptr_t end;
+    std::uintptr_t rest;
+    std::uint64_t offset;
+    dev_t device;
+    ino_t file;
+    bool shared;
+};
+
+std::mutex g_fileTailsLock;
+std::map<std::uintptr_t, FileTail> g_fileTails;
+std::atomic<std::size_t> g_fileTailCount{0};
+
+void ForgetFileTails(std::uintptr_t start, std::uintptr_t end) {
+    if (g_fileTailCount.load(std::memory_order_acquire) == 0) return;
+    std::lock_guard lock(g_fileTailsLock);
+    auto it = g_fileTails.lower_bound(start);
+    while (it != g_fileTails.end() && it->first < end) {
+        ::munmap(reinterpret_cast<void*>(it->second.rest), it->second.end - it->first);
+        it = g_fileTails.erase(it);
+    }
+    g_fileTailCount.store(g_fileTails.size(), std::memory_order_release);
+}
+
+bool FileTailGrown(const FileTail& tail, const struct stat& status) {
+    return tail.device == status.st_dev && tail.file == status.st_ino && static_cast<std::uint64_t>(status.st_size) > tail.offset;
+}
+
+void ZeroFileTail(void* mapped, std::size_t len, int nativeProtection, int nativeFlags, int descriptor, std::uint64_t offset) {
+    struct stat status{};
+    if (::fstat(descriptor, &status) != 0) throw std::system_error(errno, std::generic_category(), "map file: read the file size");
+    const auto fileEnd = static_cast<std::uint64_t>(status.st_size);
+    if (fileEnd <= offset || fileEnd - offset >= len) return;
+    const auto hostPage = static_cast<std::uint64_t>(::sysconf(_SC_PAGESIZE));
+    const auto backed = (fileEnd - offset + hostPage - 1) / hostPage * hostPage;
+    const auto pageEnd = (fileEnd - offset + PS5_PAGE_SIZE - 1) / PS5_PAGE_SIZE * PS5_PAGE_SIZE;
+    if (backed >= pageEnd) return;
+    const auto start = reinterpret_cast<std::uintptr_t>(mapped) + backed;
+    const auto bytes = static_cast<std::size_t>(pageEnd - backed);
+    std::lock_guard lock(g_fileTailsLock);
+    const auto tail = g_fileTails.emplace(start, FileTail{start + bytes, 0, offset + backed, status.st_dev, status.st_ino, nativeFlags == MAP_SHARED}).first;
+    void* rest = ::mmap(nullptr, bytes, PROT_NONE, nativeFlags, descriptor, static_cast<off_t>(offset + backed));
+    if (rest == MAP_FAILED || ::mmap(reinterpret_cast<void*>(start), bytes, nativeProtection, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+        const int error = errno;
+        if (rest != MAP_FAILED) ::munmap(rest, bytes);
+        g_fileTails.erase(tail);
+        throw std::system_error(error, std::generic_category(), "map file: zero the rest of the last page");
+    }
+    tail->second.rest = reinterpret_cast<std::uintptr_t>(rest);
+    g_fileTailCount.store(g_fileTails.size(), std::memory_order_release);
+}
+
+void RestoreFileTailsLocked(const struct stat& status) {
+    std::lock_guard protectionLock(g_protectionLock);
+    std::lock_guard lock(g_fileTailsLock);
+    const auto hostPage = static_cast<std::uint64_t>(::sysconf(_SC_PAGESIZE));
+    for (auto it = g_fileTails.begin(); it != g_fileTails.end();) {
+        const auto start = it->first;
+        const auto tail = it->second;
+        const auto protection = g_protections.upper_bound(start);
+        if (!FileTailGrown(tail, status) || protection == g_protections.begin() || std::prev(protection)->second.end < tail.end) {
+            ++it;
+            continue;
+        }
+        const auto nativeProtection = LinuxProtFromSce(std::prev(protection)->second.prot);
+        const auto* stored = reinterpret_cast<const unsigned char*>(start);
+        void* rest = reinterpret_cast<void*>(tail.rest);
+        if (!tail.shared && ((nativeProtection & PROT_READ) == 0 || std::any_of(stored, stored + (tail.end - start), [](unsigned char byte) { return byte != 0; }))) {
+            ::munmap(rest, tail.end - start);
+            it = g_fileTails.erase(it);
+            continue;
+        }
+        const auto grown = (static_cast<std::uint64_t>(status.st_size) - tail.offset + hostPage - 1) / hostPage * hostPage;
+        const auto bytes = static_cast<std::size_t>(std::min<std::uint64_t>(tail.end - start, grown));
+        if (::mprotect(rest, bytes, nativeProtection) != 0 || ::mremap(rest, bytes, bytes, MREMAP_MAYMOVE | MREMAP_FIXED, reinterpret_cast<void*>(start)) == MAP_FAILED)
+            throw std::system_error(errno, std::generic_category(), "show the grown end of a mapped file");
+        it = g_fileTails.erase(it);
+        if (start + bytes < tail.end) it = g_fileTails.emplace(start + bytes, FileTail{tail.end, tail.rest + bytes, tail.offset + bytes, tail.device, tail.file, tail.shared}).first;
+    }
+    g_fileTailCount.store(g_fileTails.size(), std::memory_order_release);
+}
+
 bool FlexibleBacking(std::uintptr_t address, std::size_t bytes, int* file, std::uint64_t* offset) {
     std::lock_guard lock(g_flexibleFilesLock);
     auto it = g_flexibleFiles.upper_bound(address);
@@ -1312,6 +1395,7 @@ bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, 
         const auto address = reinterpret_cast<std::uintptr_t>(addr);
 #if defined(__linux__)
         ForgetFlexibleFiles(address, address + len);
+        ForgetFileTails(address, address + len);
 #elif defined(_WIN32)
         ErasePastEnd(addr, len);
 #endif
@@ -1397,6 +1481,7 @@ void ArenaForget(void* addr, size_t len) {
 void Unmap(void* addr, size_t len) {
 #if defined(__linux__)
     ForgetFlexibleFiles(reinterpret_cast<std::uintptr_t>(addr), reinterpret_cast<std::uintptr_t>(addr) + len);
+    ForgetFileTails(reinterpret_cast<std::uintptr_t>(addr), reinterpret_cast<std::uintptr_t>(addr) + len);
 #endif
 #if defined(__linux__) || defined(__EMSCRIPTEN__) || defined(__APPLE__)
     if (ArenaAvailable() && GuestArena::GuestArenaContains_nid_postfix(addr, len))
@@ -2066,6 +2151,24 @@ int DoMapZero(void** addr, size_t len, int prot, int flags) {
     return MapAnonymous(addr, len, prot, flags, PS5_PAGE_SIZE, false, true);
 }
 
+#if defined(__linux__)
+void ShowFileGrowth_nid_no_patch(int descriptor, const char* path) {
+    if (g_fileTailCount.load(std::memory_order_acquire) == 0) return;
+    const int error = errno;
+    struct stat status{};
+    const bool known = ::fstatat(descriptor, path, &status, AT_EMPTY_PATH) == 0;
+    errno = error;
+    if (!known) return;
+    {
+        std::lock_guard lock(g_fileTailsLock);
+        if (std::none_of(g_fileTails.begin(), g_fileTails.end(), [&](const auto& tail) { return FileTailGrown(tail.second, status); })) return;
+    }
+    const GuestAllocations::Mutation mutation;
+    RestoreFileTailsLocked(status);
+    errno = error;
+}
+#endif
+
 int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, int descriptor, std::uint64_t offset, size_t alignment) {
     ValidateOutput(addr);
     if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0 || (offset & (PS5_PAGE_SIZE - 1)) != 0 || len > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()) || offset > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) - len) return SCE_KERNEL_ERROR_EINVAL;
@@ -2099,6 +2202,9 @@ int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, i
         throw std::system_error(error, std::generic_category(), "make a guest file mapping executable");
     }
     try {
+#ifdef __linux__
+        ZeroFileTail(mapped, len, nativeProtection, shared ? MAP_SHARED : MAP_PRIVATE, descriptor, offset);
+#endif
         mutation.Add(mapped, len, (prot & 3) != 0, (prot & 2) != 0, false);
     } catch (...) {
         Unmap(mapped, len);
@@ -2108,6 +2214,10 @@ int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, i
     EraseReservations(mapped, len);
     RecordMap(mapped, len, prot);
     SetSharedMapping(mapped, len, shared);
+#ifdef __linux__
+    struct stat status{};
+    if (g_fileTailCount.load(std::memory_order_acquire) != 0 && ::fstat(descriptor, &status) == 0) RestoreFileTailsLocked(status);
+#endif
     Trace("map file %p+0x%zx offset=0x%llx prot=0x%x flags=0x%x", mapped, len, static_cast<unsigned long long>(offset), prot, flags);
     return 0;
 #elif defined(__EMSCRIPTEN__)

@@ -1354,9 +1354,13 @@ void MappingEndOfFile(const char* directory) {
         Check(mapping.address != MapFailed);
         const auto* bytes = static_cast<const volatile char*>(mapping.address);
         for (std::size_t offset = 3; offset < 4096; ++offset) Check(bytes[offset] == 0);
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
         for (std::size_t offset = 4096; offset < MapPage; ++offset) Check(bytes[offset] == 0);
-#elif defined(__linux__)
+#endif
+#ifdef __linux__
+        const auto longer = TryMapping(fd, MapPage * 2, 1, kind, 0);
+        Check(longer.address != MapFailed);
+        const auto* pastEnd = static_cast<const volatile char*>(longer.address) + MapPage;
         const auto child = fork();
         Check(child >= 0);
         if (child == 0) {
@@ -1366,10 +1370,11 @@ void MappingEndOfFile(const char* directory) {
             coreLimit.rlim_max = coreLimit.rlim_cur;
             if (setrlimit(RLIMIT_CORE, &coreLimit) != 0) _exit(1);
             std::signal(SIGBUS, SIG_DFL);
-            _exit(bytes[4096]);
+            _exit(*pastEnd);
         }
         int status = 0;
         Check(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGBUS);
+        Check(munmap_nid_postfix(longer.address, MapPage * 2) == 0);
 #endif
         Check(munmap_nid_postfix(mapping.address, MapPage) == 0);
     }

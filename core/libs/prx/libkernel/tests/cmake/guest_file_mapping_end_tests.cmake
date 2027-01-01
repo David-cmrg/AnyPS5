@@ -1,0 +1,12 @@
+if(BUILD_TESTING AND NOT APPLE)
+    add_test_executable(guest_file_mapping_end_tests ${LIBS_INCLUDE_DIR}/tests/GuestFileMappingEnd.cpp)
+    target_include_directories(guest_file_mapping_end_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_file_mapping_end_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_file_mapping_end_tests)
+    add_test(NAME guest_file_mapping_end COMMAND guest_file_mapping_end_tests)
+    set_tests_properties(guest_file_mapping_end PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_file_mapping_end PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
+endif()
