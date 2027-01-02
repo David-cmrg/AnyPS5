@@ -1998,6 +1998,8 @@ public:
             std::erase_if(plane.replaced, [](const auto& old) { return old.expired(); });
             if (plane.storage != nullptr) plane.replaced.push_back(plane.storage);
             plane.storage = raw16Backing ? StorageTexture::CreateRaw16Depth(context, *context.detiler, resource, 0) : StorageTexture::Create(context, *context.detiler, resource, 0);
+        } else {
+            static_cast<void>(plane.storage->Refresh());
         }
         if (overwrite != nullptr) {
             ++depthClearCounters().copiesSkipped;

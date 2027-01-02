@@ -407,6 +407,22 @@ void TestStorage(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::S
     plane.ExpectStored("after an R16_UINT store of 4 and a draw below it");
 }
 
+void TestStorageAfterStoredDraw(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, VkFormat format, const std::string& name) {
+    Plane plane(device, shaders, format, 0, false, name + " a shader stores into twice");
+    plane.DrawQuarter({{0, 0}, Extent});
+    StoreRow(device, StoreOneCode, plane.Address(), Unorm16);
+    plane.DrawQuarter({{0, 0}, Extent});
+    auto depths = Depths(Texels, Quarter);
+    plane.Expect(depths);
+    plane.ExpectStored("after a store between two draws");
+    StoreRow(device, StoreOneCode, plane.Address(), Unorm16);
+    Fill(depths, {{0, 0}, {StoreThreads, 1}}, 0xffffu);
+    plane.Expect(depths);
+    AgcDriver::GuestMemory::FlushGpuWrites(plane.Address(), Units * Unit);
+    plane.ExpectStored("after the second store");
+    plane.ExpectDepth("after the second store");
+}
+
 void TestLinearStorage(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, VkFormat format, const std::string& name) {
     constexpr VkExtent2D extent{256, 256};
     constexpr std::size_t texels = static_cast<std::size_t>(extent.width) * extent.height;
@@ -442,6 +458,7 @@ void Run(AgcDriver::VulkanDevice& device, VkFormat format, const std::string& na
     TestClearedForOtherExtent(device, shaders, format, false, name);
     TestClearedForOtherExtent(device, shaders, format, true, name);
     TestStorage(device, shaders, format, name);
+    TestStorageAfterStoredDraw(device, shaders, format, name);
     TestLinearStorage(device, shaders, format, name);
     TestFailedLoad(device, shaders, format, false, name);
     TestFailedLoad(device, shaders, format, true, name);
