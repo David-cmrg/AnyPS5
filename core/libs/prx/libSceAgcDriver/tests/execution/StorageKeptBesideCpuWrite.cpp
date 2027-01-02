@@ -388,6 +388,8 @@ bool WatchImports(const AgcDriver::Graphics::Context& context) {
     return ImportStaysWatched(context);
 }
 
+bool comparedPages = false;
+
 enum class NextUse { CpuRead, Dispatch };
 
 bool OtherPagesSurvive(const Surface& image, NextUse use, const char* name, bool requireWatch, std::optional<std::size_t> late = {}) {
@@ -403,7 +405,7 @@ bool OtherPagesSurvive(const Surface& image, NextUse use, const char* name, bool
     GuestSurface surface;
     Dispatch(surface.Data(), image);
     Require(std::all_of(surface.Data(), surface.Data() + bytes, [](std::uint8_t byte) { return byte == 0; }), "storage kept beside a CPU write: the results reached guest memory before the CPU's write, so none was pending");
-    if (!AgcDriver::GuestMemory::Watched(reinterpret_cast<std::uint64_t>(surface.Data()), bytes)) {
+    if (!comparedPages && !AgcDriver::GuestMemory::Watched(reinterpret_cast<std::uint64_t>(surface.Data()), bytes)) {
         Require(!requireWatch, "storage kept beside a CPU write: the image left the write watch, so no write into it is seen");
         std::cout << "storage kept beside a CPU write, " << image.name << ", one page written, " << name << ": not run, the image is outside the write watch\n";
         return true;
@@ -422,6 +424,16 @@ bool OtherPagesSurvive(const Surface& image, NextUse use, const char* name, bool
     }
     Read(surface.Data(), bytes);
     return Report(std::string(image.name) + ", one page written, " + name, FirstDifference(surface.Data(), expected.data(), bytes, "is neither the CPU's nor the result"));
+}
+
+bool ImagesLeaveWatch() {
+    GuestSurface probe;
+    const Surface image{"probe", 128, 128, TileRenderX64KiB};
+    const auto bytes = std::size_t{image.width} * image.height * TexelBytes;
+    Dispatch(probe.Data(), image);
+    const bool left = !AgcDriver::GuestMemory::Watched(reinterpret_cast<std::uint64_t>(probe.Data()), bytes);
+    Read(probe.Data(), bytes);
+    return left;
 }
 
 bool DeviceStoresCountAsCpuWrites() {
@@ -447,7 +459,7 @@ bool StoredOnceWhenWrittenOver(const Surface& image, bool requireWatch) {
     GuestSurface surface;
     const auto address = reinterpret_cast<std::uint64_t>(surface.Data());
     Dispatch(surface.Data(), image);
-    if (!AgcDriver::GuestMemory::Watched(address, bytes)) {
+    if (!comparedPages && !AgcDriver::GuestMemory::Watched(address, bytes)) {
         Require(!requireWatch, "storage kept beside a CPU write: the image left the write watch, so no write into it is seen");
         std::cout << "storage kept beside a CPU write, " << name << ": not run, the image is outside the write watch\n";
         return true;
@@ -539,7 +551,7 @@ bool StepsAgree(const Surface& image, bool requireWatch, const char* name, const
     lateStored = false;
     for (std::size_t k = 0; k < steps.size(); ++k) {
         steps[k](surface.Data());
-        if (k == 0 && !AgcDriver::GuestMemory::Watched(reinterpret_cast<std::uint64_t>(surface.Data()), bytes)) {
+        if (k == 0 && !comparedPages && !AgcDriver::GuestMemory::Watched(reinterpret_cast<std::uint64_t>(surface.Data()), bytes)) {
             Require(!requireWatch, "storage kept beside a CPU write: the image left the write watch, so no write into it is seen");
             std::cout << "storage kept beside a CPU write, " << image.name << ", " << name << ": not run, the image is outside the write watch\n";
             return true;
@@ -644,6 +656,12 @@ int main(int argc, char** argv) {
         const bool requireWarning = given("--require-warning");
         if (requireWatch && !AgcDriver::GuestMemory::WriteWatched()) {
             std::puts("skipped, the device lacks a write watch for guest memory");
+            return VulkanTestSkipped;
+        }
+        comparedPages = given("--compared-pages");
+        if (comparedPages && !ImagesLeaveWatch()) {
+            AgcDriverShutdown_nid_postfix();
+            std::puts("skipped, images stay inside the write watch on this device, so no page was compared");
             return VulkanTestSkipped;
         }
         constexpr std::array<Image, 2> images{{

@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## change [Pending storage-image results over memory outside the write watch]
+
+- [Pending storage-image results over memory outside the write watch](../../../core/libs/prx/libSceAgcDriver/Graphics/src/Texture.cpp) (libSceAgcDriver) leave to the CPU the 4 KiB pages whose bytes differ from the ones saved at the upload, the fill, the image copy, the previous store or the moment their range left the watch (`Unwatch`, or a host import that does not stay watched or whose page walk fails), and whole 64 KiB blocks where the watch saw the CPU write before that moment. A page into which the CPU stored the bytes it already held gets the results: nothing but the bytes tells such a store. A store made on the GPU saves its bytes through a host-visible copy that becomes the saved bytes when its batch completes; a store or a refresh that needs them earlier waits for that batch. A unit without a write generation saves the guest bytes when results land in it outside the watch. One whose range leaves the watch while its results are pending saves its bytes through the unwatch hook, which also runs when a failed collect takes a range out of the watch.
