@@ -1998,6 +1998,8 @@ public:
             std::erase_if(plane.replaced, [](const auto& old) { return old.expired(); });
             if (plane.storage != nullptr) plane.replaced.push_back(plane.storage);
             plane.storage = raw16Backing ? StorageTexture::CreateRaw16Depth(context, *context.detiler, resource, 0) : StorageTexture::Create(context, *context.detiler, resource, 0);
+        } else {
+            static_cast<void>(plane.storage->Refresh());
         }
         if (overwrite != nullptr) {
             ++depthClearCounters().copiesSkipped;
@@ -8967,6 +8969,11 @@ std::vector<LayeredSlice> layeredSlices(const Context& context, const LayeredDep
     return slices;
 }
 
+void syncForStorage(DepthSurface& surface, bool stencil) {
+    if (stencil && surface.StencilMirrorable()) surface.SyncStencilFromMemory(stencilResource(surface.target));
+    if (!stencil && mirrorable(surface.target)) surface.SyncFromMemory(mirrorResource(surface.target));
+}
+
 std::shared_ptr<StorageTexture> layeredDepthStorage(const Context& context, DepthSurface& surface, const GuestTextureResource& resource, std::uint32_t mip) {
     auto target = surface.target;
     target.address = resource.baseAddress;
@@ -8979,6 +8986,9 @@ std::shared_ptr<StorageTexture> layeredDepthStorage(const Context& context, Dept
     for (auto layer = resource.baseArray; layer < layers; ++layer) {
         const auto* slice = depthSlice(context.device, resource.baseAddress + geometry.GuestLayerOffset(layer), target);
         if (slice != nullptr && !readsPlaneLayout(*slice, resource, layer, VK_IMAGE_ASPECT_DEPTH_BIT)) return nullptr;
+    }
+    for (auto layer = resource.baseArray; layer < layers; ++layer) {
+        if (auto* slice = depthSlice(context.device, resource.baseAddress + geometry.GuestLayerOffset(layer), target); slice != nullptr) syncForStorage(*slice, false);
     }
     const std::tuple key{context.device, resource.baseAddress, resource.width, resource.height, layers, resource.format, static_cast<int>(resource.tileMode), static_cast<int>(resource.dimension), resource.baseArray, resource.pipeBankXor, target.format};
     auto found = layeredStorages().find(key);
@@ -9008,7 +9018,10 @@ std::shared_ptr<StorageTexture> DepthSurfaceStorage(const Context& context, std:
     auto& surface = *found;
     const bool stencil = surface.target.stencilAddress != 0 && surface.target.stencilAddress == resource.baseAddress;
     if (!readsPlaneLayout(surface, resource, 0, stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT)) return nullptr;
-    if (stencil || resource.dimension != TextureDimension::k2DArray || (resource.baseArray == 0 && resource.depthOrLastArray == 0)) return surface.Storage(words, resource, mip);
+    if (stencil || resource.dimension != TextureDimension::k2DArray || (resource.baseArray == 0 && resource.depthOrLastArray == 0)) {
+        if (surface.StorageViewMatches(words, resource)) syncForStorage(surface, stencil);
+        return surface.Storage(words, resource, mip);
+    }
     if (!surface.StorageViewMatches(words, resource)) return nullptr;
     return layeredDepthStorage(context, surface, ViewedArrayWindow(resource, true), mip);
 }
