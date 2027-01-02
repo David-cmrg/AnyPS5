@@ -606,6 +606,7 @@ void DrawPipeline::EnqueueStore(Commit commit, std::uint64_t address, std::vecto
 }
 
 void DrawPipeline::enqueue(Item item) {
+    if (!item.draw) item.epoch = EpochToken().load(std::memory_order_relaxed);
     if (DrawFinisher::Busy() && !DrawFinisher::OnFinisherThread()) {
         if (DrawFinisher::Overlap()) DrawFinisher::NoteDrain(DrawFinisher::DrainSite::Commit, true);
         DrawFinisher::Get().Drain();
@@ -741,6 +742,7 @@ void DrawPipeline::run() {
     for (;;) {
         Commit* commit = nullptr;
         bool isDraw = false;
+        std::uint64_t epoch = 0;
         SpinUntil(HandoffSpinWindow(), [&] { return outstanding.load(std::memory_order_acquire) != 0; });
         {
             std::unique_lock lock(mutex);
@@ -750,12 +752,14 @@ void DrawPipeline::run() {
             if (items.empty()) break;
             commit = stopped ? nullptr : &items.front().commit;
             isDraw = items.front().draw;
+            epoch = items.front().epoch;
         }
         const auto start = commitClock(timed);
         std::exception_ptr fatal;
         bool failed = false;
         bool shutdown = false;
         try {
+            if (epoch != 0) FollowEpoch(epoch);
             if (commit != nullptr) (*commit)();
             if (!isDraw) GuestMemory::BreakProofs(GuestMemory::StoreSite::NonDraw);
         } catch (const std::exception&) {
