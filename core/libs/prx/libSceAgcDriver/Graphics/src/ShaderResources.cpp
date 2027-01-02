@@ -910,6 +910,10 @@ private:
     bool outermost;
 };
 
+bool currentForView(const StorageTexture& source, std::uint64_t address, std::size_t bytes) {
+    return GuestMemory::UnchangedSince(address, bytes, source.GenerationFor(address, bytes)) && !source.NewerPendingOver(address, bytes);
+}
+
 void refreshForView(StorageTexture& source, const GuestTextureResource& resource) {
     if (resource.dimension == TextureDimension::k2D && source.ImageLayers() > 1) source.RefreshLayers(resource.baseArray, 1);
     else source.Refresh();
@@ -1650,7 +1654,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     // so a write the game made since the last walk is invisible until a collect stamps its page. The
     // walk is memoized per packet, so a texture viewed from a storage image repeats it for free.
     auto generation = GuestMemory::CollectWrites(address, bytes);
-    if (source != nullptr && !GuestMemory::UnchangedSince(address, bytes, source->GenerationFor(address, bytes))) {
+    if (source != nullptr && !currentForView(*source, address, bytes)) {
         // The CPU wrote the memory while results were pending: Refresh merges them the usual way.
         refreshForView(*source, resource);
         scanned.reset();
@@ -1739,7 +1743,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
             // see (keys, and no pending results to prefer) ends the view: a snapshot holds the clear.
             const bool aliasServed = !stagedFlushed && source != nullptr && source != it->source && *keys == DccKeys::Uncompressed && !RuntimeSwitches::Set(RuntimeSwitch::NoAliasViews) && it->source->IsPendingAlias(*source);
             if (!stagedFlushed && it->surfaceBytes == guestBytes && (source == nullptr || source == it->source || aliasServed) && (source != nullptr || *keys == DccKeys::Uncompressed) && StorageImageServesMetadata(*it->source, resource)) {
-                if (aliasServed || !GuestMemory::UnchangedSince(address, bytes, it->source->GenerationFor(address, bytes))) refreshForView(*it->source, resource);
+                if (aliasServed || !currentForView(*it->source, address, bytes)) refreshForView(*it->source, resource);
                 if (aliasServed) counters.aliasViews.fetch_add(1, std::memory_order_relaxed);
                 if (it->texture->IsDepthCopy()) it->texture->RefreshDepthCopy();
                 it->keys = *keys;
@@ -5640,7 +5644,7 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
         };
         for (std::size_t k = 0; k < pending.size(); ++k) {
             if (!pending[k].overlaps) continue;
-            if (OwnImageRefreshEnabled() && owners[k].viewUncompressed && pending[k].found == pending[k].except) {
+            if (OwnImageRefreshEnabled() && owners[k].viewUncompressed && pending[k].found == pending[k].except && !pending[k].except->NewerPendingOver(pending[k].begin, static_cast<std::size_t>(pending[k].end - pending[k].begin))) {
                 if (BuildProfiled()) Revalidations().ownSourceViews.fetch_add(1, std::memory_order_relaxed);
                 accepted = true;
                 continue;
@@ -5790,7 +5794,7 @@ ShaderResources::OwnRefreshFallback ShaderResources::refreshOwnObjects(std::span
                 overlap.alias = found.get();
                 return OwnRefreshFallback::Count;
             }
-            if (!GuestMemory::UnchangedSince(address, bytes, source->GenerationFor(address, bytes))) {
+            if (!currentForView(*source, address, bytes)) {
                 countOwnRefresh(false);
                 refreshForView(*source, surface.resource);
             }

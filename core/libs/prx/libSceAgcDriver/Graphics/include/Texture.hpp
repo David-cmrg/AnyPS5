@@ -537,6 +537,7 @@ public:
     // (Texture::CanCopyFrom, ResidentPresentable).
     static std::shared_ptr<StorageTexture> FindPending(std::uint64_t address, std::uint64_t bytes);
     bool PendingOverlapsRange(std::uint64_t address, std::size_t bytes) const;
+    bool NewerPendingOver(std::uint64_t address, std::size_t bytes) const;
     bool IsPendingAlias(const StorageTexture& pending) const;
     VkDevice Device() const;
     static std::uint64_t EightBitWrites();
@@ -995,6 +996,7 @@ private:
     bool overlaps(std::uint64_t address, std::size_t bytes) const;
     bool pendingUnitsOverlap(std::uint64_t address, std::size_t bytes) const;
     bool pendingOverlapsRange(std::uint64_t address, std::size_t bytes) const;
+    bool writtenBefore(const StorageTexture& other, std::uint64_t address, std::size_t bytes) const;
     static bool trapReadsAtLabel(const StorageTexture* texture);
     // Whether the image is live (not released) and overlaps the fill: the test that gives ClassifyFill
     // its overlapping images, and that NoteKeysFill and ClearByKeysFill use to bound the key match.

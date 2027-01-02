@@ -5859,6 +5859,27 @@ bool StorageTexture::PendingOverlapsRange(std::uint64_t address, std::size_t byt
     return pendingOverlapsRange(address, bytes);
 }
 
+bool StorageTexture::writtenBefore(const StorageTexture& other, std::uint64_t address, std::size_t bytes) const {
+    const bool lender = borrowedVersion == other.version && borrowedFrom.lock().get() == &other;
+    for (std::uint32_t theirs = 0; theirs < other.trackedLayers; ++theirs) {
+        if (!other.layerPending[theirs]) continue;
+        const auto begin = std::max(address, other.layerBegin(theirs));
+        const auto end = std::min(address + bytes, other.layerBegin(theirs) + other.layerBytes(theirs));
+        for (std::uint32_t own = 0; own < trackedLayers; ++own) {
+            if (layerBegin(own) >= end || begin >= layerBegin(own) + layerBytes(own)) continue;
+            if (layerRecorded[own] < other.layerRecorded[theirs] && !(lender && borrowedUnits[own])) return true;
+        }
+    }
+    return false;
+}
+
+bool StorageTexture::NewerPendingOver(std::uint64_t address, std::size_t bytes) const {
+    auto& pending = Pending();
+    std::lock_guard lock(pending.mutex);
+    if (!pending.textures.MayOverlap(address, bytes)) return false;
+    return std::any_of(pending.textures.begin(), pending.textures.end(), [&](const StorageTexture* other) { return other != this && other->pendingOverlapsRange(address, bytes) && writtenBefore(*other, address, bytes); });
+}
+
 bool StorageTexture::overlapsLive(std::uint64_t address, std::size_t bytes) const {
     return !released && guestBytes != 0 && overlaps(address, bytes);
 }
