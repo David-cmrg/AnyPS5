@@ -66,6 +66,15 @@ void noteDmaCopyDestination(std::span<const std::uint32_t> packet) {
     if (dmaCopiesToMemory(packet)) Graphics::NoteCopyDestination(dmaAddress(packet[4], packet[5]), static_cast<std::size_t>(Pm4::DmaBytes(packet)));
 }
 
+void storeDepthUnderCpuDma(std::span<const std::uint32_t> packet) {
+    if (packet.size() < 7) return;
+    const auto store = [&](std::uint32_t selector, std::uint64_t address) {
+        if (selector == 0u || selector == 3u) static_cast<void>(Graphics::FlushDepthPlanes(address, Pm4::DmaBytes(packet)));
+    };
+    store(Pm4::DmaSource(packet), dmaAddress(packet[2], packet[3]));
+    store(Pm4::DmaDestination(packet), dmaAddress(packet[4], packet[5]));
+}
+
 }
 
 bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue, std::span<const std::uint32_t> packet, std::uint32_t header, std::uint32_t opcode, std::optional<std::uint32_t> interrupt, bool& wroteOnGpu, bool& endOfPipeInterrupt, bool& interruptDeferred, bool& drawPacket, bool& sampleDump) {
@@ -188,6 +197,7 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
         constexpr std::size_t gpuStoreLimit = 65536;
         bool drained = true;
         const auto copy = opcode == 0x50 ? decodeCopy(packet) : std::nullopt;
+        if (opcode == 0x50 && !copy.has_value() && dmaCopiesToMemory(packet)) storeDepthUnderCpuDma(packet);
         const auto copyBehindPendingSource = [&] { return copy.has_value() && copyOnGpuBehindPendingSource(*copy, submission.queue); };
         const bool gdsDestination = opcode == 0x50 && packet.size() >= 7 && Pm4::DmaDestination(packet) == Pm4::DmaSelectGds;
         const bool gdsOnGpu = gdsDestination && Pm4::GdsImportable();
@@ -318,6 +328,7 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
 
             recordDeferredLabels(draining.get(), submission.queue);
             if (draining != nullptr) {
+                if (opcode == 0x50) storeDepthUnderCpuDma(packet);
                 static_cast<void>(Graphics::StorageTexture::StoreDrawnLinear("drain"));
                 if (unlockedDrain && draining->CanWaitUnlocked()) epoch = draining->SubmitAndEpoch();
                 else draining->WaitIdle();
