@@ -559,7 +559,7 @@ bool clearNeedsTargetLayout(const ColorTarget& color, DccKeys keys) {
 }
 
 void materializeRegisterClear(const Context& context, const ColorTarget& color, StorageTexture& resident) {
-    if (color.dccAddress == 0 || resident.Descriptor().dccAddress != color.dccAddress) return;
+    if (color.dccAddress == 0 || color.mipCount > 1) return;
     const auto provedKeys = ProvedCurrentDccKeys(color.dccAddress, color.bytes, resident.TargetKeyProof());
     const auto keyBytes = static_cast<std::size_t>(color.bytes / 256);
     if (clearNeedsTargetLayout(color, provedKeys)) {
