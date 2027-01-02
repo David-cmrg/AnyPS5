@@ -1498,6 +1498,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         } catch (const std::exception& error) {
             if (rethrow(error)) return;
         }
+        if (filledKeys) Graphics::StorageTexture::NoteKeysFill(keysFill->base, keysFill->bytes, static_cast<std::uint8_t>(keysFill->pattern[0]));
         if (keysRecorder != nullptr && keysRecorder == Graphics::Recorder::Active()) {
             const auto note = keysRecorder->LastWriteNote(keysFill->base, keysFill->bytes);
             if (note != 0 && note != keysNoteBefore) Graphics::NoteKeysFillOnGpu(keysFill->base, keysFill->bytes, *filledKeys);
