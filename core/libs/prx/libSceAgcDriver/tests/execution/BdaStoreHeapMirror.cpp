@@ -1,6 +1,8 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BindlessResolvers.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
@@ -966,6 +968,100 @@ bool TrappedPageTests(AgcDriver::VulkanDevice& device) {
     return true;
 }
 
+enum class CopiedAccess { AddressLoad, DescriptorLoad, DescriptorStore };
+
+void TrappedCopyTest(AgcDriver::VulkanDevice& device, CopiedAccess access, std::span<const std::pair<std::uint64_t, std::uint64_t>> runs, const std::string& what) {
+    constexpr std::uint64_t Trapped = 6 * Block - Page;
+    constexpr std::uint64_t PageEnd = Trapped + Page - sizeof(std::uint32_t);
+    const GuestHeap heap(true, runs);
+    const OutputBlock other;
+    const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+    heap.Store(Trapped, 0x404u);
+    heap.Store(PageEnd, 0x505u);
+    std::fill(other.Data(), other.Data() + Threads, 0x606u);
+    const auto page = BufferDescriptor(heap.Address() + Trapped, static_cast<std::uint32_t>(Threads * sizeof(std::uint32_t)));
+    const auto block = BufferDescriptor(reinterpret_cast<std::uintptr_t>(other.Data()), static_cast<std::uint32_t>(Threads * sizeof(std::uint32_t)));
+    const bool stored = access == CopiedAccess::DescriptorStore;
+    auto userData = access == CopiedAccess::AddressLoad ? AddressData(heap.Address() + Trapped) : std::vector<std::uint32_t>(stored ? block.begin() : page.begin(), stored ? block.end() : page.end());
+    userData.resize(4);
+    userData.insert(userData.end(), stored ? page.begin() : block.begin(), stored ? page.end() : block.end());
+    const auto code = access == CopiedAccess::AddressLoad ? std::span<const std::uint32_t>(LoadCode) : std::span<const std::uint32_t>(CopyCode);
+    const auto result = Compile(device, code, userData);
+    GuestAllocations::GuestAllocationsInvalidate_nid_postfix(static_cast<std::uintptr_t>(heap.Address()), static_cast<std::size_t>(heap.Bytes()));
+    {
+        const PageTrap trap(heap.Address() + Trapped);
+        {
+            const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+        }
+        device.WaitIdle();
+    }
+    AgcDriver::GuestMemory::FlushGpuWrites(heap.Address(), static_cast<std::size_t>(heap.Bytes()));
+    Require(AgcDriver::Graphics::HeapMirrorsWithin(heap.Address(), heap.Address() + HeapBytes).mirrors == 0, "BDA store heap mirror: the heap was heap mirrored for " + what);
+    const auto got = stored ? heap.Load(Trapped) : other.Data()[0];
+    const auto expected = stored ? 0x606u : 0x404u;
+    Require(got == expected, "BDA store heap mirror: " + what + " gave " + Hex(got) + ", expected " + Hex(expected));
+    Require(heap.Load(PageEnd) == 0x505u, "BDA store heap mirror: " + what + " changed the end of the page");
+}
+
+void TrappedReadTest(AgcDriver::VulkanDevice& device, bool table) {
+    constexpr std::uint64_t Trapped = 6 * Block - Page;
+    constexpr std::uint32_t Stride = 16;
+    const GuestHeap heap(true);
+    const auto first = Trapped - Stride / 2;
+    for (std::uint32_t word = 0; word < 8; ++word) heap.Store(first + word * sizeof(word), 0x700u + word);
+    GuestAllocations::GuestAllocationsInvalidate_nid_postfix(static_cast<std::uintptr_t>(heap.Address()), static_cast<std::size_t>(heap.Bytes()));
+    std::array<std::uint32_t, 8> words{};
+    {
+        const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        const PageTrap trap(heap.Address() + Trapped);
+        if (table) {
+            AgcDriver::Graphics::GuestBindlessMemory memory;
+            Require(memory.Mapped(heap.Address() + Trapped, sizeof(words)), "BDA store heap mirror: a descriptor table in a read-trapped page counts as unmapped");
+            Require(memory.Read(heap.Address() + first, words), "BDA store heap mirror: a descriptor table that runs into a read-trapped page was not read");
+        } else {
+            const auto copy = AgcDriver::Graphics::CopyZeroPaddedDrawInput(device.graphicsContext(), heap.Address() + first, sizeof(words), Stride, Stride);
+            std::memcpy(words.data(), copy.buffer->Bytes().data(), sizeof(words));
+        }
+    }
+    for (std::uint32_t word = 0; word < 8; ++word) {
+        const auto expected = table || word < Stride / sizeof(word) ? 0x700u + word : 0u;
+        Require(words[word] == expected, "BDA store heap mirror: word " + std::to_string(word) + " of a " + (table ? "descriptor table" : "vertex") + " that runs into a read-trapped page is " + Hex(words[word]) + ", expected " + Hex(expected));
+    }
+}
+
+bool TrappedCopyTests(AgcDriver::VulkanDevice& device) {
+    static_cast<void>(AgcDriver::Graphics::LabelReadTrapsReady());
+    if (!GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(&ResolveUnderTheGpuMutex)) {
+        std::puts("skipped, the host write watch cannot set the read traps this test needs");
+        return false;
+    }
+    GuestWriteWatch::GuestWriteWatchSetReadTrapBypass_nid_postfix(&AgcDriver::Graphics::LabelTrapBypassed);
+    std::string failures;
+    for (const bool sparse : {false, true}) {
+        const auto runs = sparse ? std::span(SparseRuns) : std::span<const std::pair<std::uint64_t, std::uint64_t>>{};
+        const auto heap = std::string(" a copied ") + (sparse ? "sparse" : "whole") + " heap with a read-trapped page";
+        for (const auto& [access, what] : {std::pair{CopiedAccess::AddressLoad, "a load through an address from"}, std::pair{CopiedAccess::DescriptorLoad, "a load through a buffer from"}, std::pair{CopiedAccess::DescriptorStore, "a store through a buffer into"}}) {
+            try {
+                TrappedCopyTest(device, access, runs, what + heap);
+            } catch (const std::exception& error) {
+                failures += error.what();
+                failures += '\n';
+            }
+        }
+    }
+    for (const bool table : {false, true}) {
+        try {
+            TrappedReadTest(device, table);
+        } catch (const std::exception& error) {
+            failures += error.what();
+            failures += '\n';
+        }
+    }
+    Require(failures.empty(), failures);
+    return true;
+}
+
 void ReadOnlyTests(AgcDriver::VulkanDevice& device) {
     GuestHeap heap(false);
     heap.Store(StoreOffset, 0x33333333u);
@@ -1092,6 +1188,11 @@ int main(int argc, char** argv) {
         if (argc > 1 && std::string_view(argv[1]) == "--read-trapped-pages") {
             if (!TrappedPageTests(*device)) return VulkanTestSkipped;
             std::puts("BDA store heap mirror read-trapped page tests passed");
+            return 0;
+        }
+        if (argc > 1 && std::string_view(argv[1]) == "--read-trapped-copies") {
+            if (!TrappedCopyTests(*device)) return VulkanTestSkipped;
+            std::puts("BDA store heap mirror read-trapped copy tests passed");
             return 0;
         }
         if (storePagesDefault) {

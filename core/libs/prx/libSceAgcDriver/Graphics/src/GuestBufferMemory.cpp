@@ -7078,7 +7078,7 @@ bool GuestBufferMemory::EvictMirror(const std::shared_ptr<ImageMirror>& mirror) 
         if (region.mirror == mirror) {
             region.mirror.reset();
             region.hostBacked = !region.writable;
-            auto committed = GuestMemory::DescribeCommitted(region.begin, region.end - region.begin);
+            auto committed = GuestMemory::DescribeCommitted(region.begin, region.end - region.begin, false, GuestMemory::Protection::Logical);
             if (!committed.whole) {
                 region.sparse = true;
                 region.backed = std::move(committed.ranges);
@@ -7687,7 +7687,7 @@ void GuestBufferMemory::addCopiedRange(const CopiedRange& range) {
     // cannot write them, so that equals a snapshot taken now without the extra copy. Reserved heaps
     // are registered whole while the guest commits pages on demand: committed pages only.
     region.hostBacked = !range.writable;
-    auto committed = GuestMemory::DescribeCommitted(range.begin, range.end - range.begin);
+    auto committed = GuestMemory::DescribeCommitted(range.begin, range.end - range.begin, false, GuestMemory::Protection::Logical);
     if (!committed.whole) {
         region.sparse = true;
         region.backed = std::move(committed.ranges);
@@ -7855,7 +7855,7 @@ void GuestBufferMemory::addDescriptorRegion(std::uint64_t address, std::size_t b
     region.lastView = begin;
     region.overlay = overlay;
     region.partialOverlay = partialOverlay;
-    auto committed = GuestMemory::DescribeCommitted(begin, static_cast<std::size_t>(end - begin));
+    auto committed = GuestMemory::DescribeCommitted(begin, static_cast<std::size_t>(end - begin), false, GuestMemory::Protection::Logical);
     if (!committed.whole) {
         // A GPU heap bound whole while the guest commits its pages on demand, or a descriptor left
         region.sparse = true;

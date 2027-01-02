@@ -169,7 +169,7 @@ bool GuestBindlessMemory::Read(std::uint64_t address, std::span<std::uint32_t> w
     std::unique_lock gpu(GuestMemory::GpuMutex(), std::defer_lock);
     if (!GuestMemory::GpuMutex().HeldByThisThread() && !gpu.try_lock())
         throw std::runtime_error("bindless descriptor read deferred while the GPU lock is busy");
-    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes)) return false;
+    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes, false, GuestMemory::Protection::Logical)) return false;
     GuestMemory::ReadCommittedUnsynced(address, std::as_writable_bytes(words));
     return true;
 }
@@ -191,7 +191,7 @@ std::uint64_t GuestBindlessMemory::MappingSerial() {
 }
 
 bool GuestBindlessMemory::Mapped(std::uint64_t address, std::size_t bytes) {
-    return GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes) || !GuestMemory::CommittedRanges(address, bytes).empty();
+    return GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes, false, GuestMemory::Protection::Logical) || !GuestMemory::DescribeCommitted(address, bytes, false, GuestMemory::Protection::Logical).ranges.empty();
 }
 
 bool GuestBindlessMemory::WritePending(std::uint64_t address, std::size_t bytes) {
