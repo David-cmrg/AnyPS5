@@ -186,7 +186,8 @@ void CheckSharedBlock() {
 
     const auto many = TrackerGeneration();
     for (int store = 0; store < 6; ++store) MarkWritten(base + Block + static_cast<std::uint64_t>(store) * 64, 4);
-    Require(StoredOver(boundary, static_cast<std::size_t>(sharedSecond), many), "forgotten driver stores are taken as missing the range");
+    Require(!StoredOver(boundary, static_cast<std::size_t>(sharedSecond), many), "six stores of the first surface's bytes count for the second surface's part of the shared block");
+    for (int store = 0; store < 6; ++store) Require(StoredOver(base + Block + static_cast<std::uint64_t>(store) * 64, 4, many), "one of six driver stores of a block is forgotten");
 
     const auto beforeCpu = CollectWrites(base, 3 * Block);
     static_cast<volatile std::uint8_t*>(memory)[Block + 8] = 0x22;
@@ -308,7 +309,8 @@ void CheckRepeatedNeighbourStores() {
     MarkWritten(neighbour, 0x100);
     MarkWritten(neighbour + 0x5000, 0x100);
     Require(!StoredOver(freshBase, static_cast<std::size_t>(neighbour - freshBase), secondStored), "a full exact ring evicted a newer piece instead of its oldest");
-    Require(StoredOver(freshBase, static_cast<std::size_t>(neighbour - freshBase), freshSynced), "a forgotten store is not taken as a store over the rest of the block");
+    Require(!StoredOver(freshBase, static_cast<std::size_t>(neighbour - freshBase), freshSynced), "a store past a full exact ring counts for the rest of the block");
+    for (const std::uint64_t at : {0x0u, 0x1000u, 0x2000u, 0x3000u, 0x5000u}) Require(StoredOver(neighbour + at, 0x100, freshSynced), "a store past a full exact ring forgot an earlier store");
 
     const auto partial = TrackerGeneration();
     MarkWritten(neighbour + 0x5080, 0x100);
@@ -605,12 +607,55 @@ void CheckRepeatedPossibleStores() {
     MarkPossiblyWritten(neighbour, 0x100);
     MarkPossiblyWritten(neighbour + 0x5000, 0x100);
     Require(!StoredOver(freshBase, static_cast<std::size_t>(neighbour - freshBase), secondStored), "a full possible ring evicted a newer piece instead of its oldest");
-    Require(StoredOver(freshBase, static_cast<std::size_t>(neighbour - freshBase), freshSynced), "an evicted possible write is not taken as a store over the rest of the block");
+    Require(!StoredOver(freshBase, static_cast<std::size_t>(neighbour - freshBase), freshSynced), "a possible write past a full ring counts for the rest of the block");
+    for (const std::uint64_t at : {0x0u, 0x1000u, 0x2000u, 0x3000u, 0x5000u}) Require(StoredOver(neighbour + at, 0x100, freshSynced), "a possible write past a full ring forgot an earlier one");
 
     const auto partial = TrackerGeneration();
     MarkPossiblyWritten(neighbour + 0x5080, 0x100);
     Require(StoredOver(neighbour + 0x5000, 0x10, settled) && StoredOver(neighbour + 0x5100, 0x10, partial), "a possible write that overlaps an earlier piece without containing it replaced it");
     Require(!StoredOver(freshBase, static_cast<std::size_t>(neighbour - freshBase), thirdStored), "a possible write that overlaps without containing evicted a newer piece instead of the oldest");
+}
+
+void CheckScatteredStores() {
+    void* memory = AllocateWatched(4 * Block);
+    const auto base = reinterpret_cast<std::uint64_t>(memory);
+    std::memset(memory, 0x11, 4 * Block);
+    const auto synced = CollectWrites(base, 4 * Block);
+    Require(synced != 0, "the scattered stores' block is not collected");
+    constexpr std::uint64_t half = Block / 2;
+
+    for (std::uint64_t store = 0; store < 12; ++store) MarkWritten(base + half + store * 0x900, 0x80);
+    for (std::uint64_t store = 0; store < 12; ++store) Require(StoredOver(base + half + store * 0x900, 0x80, synced), "one of twelve stores of a block is forgotten");
+    Require(!StoredOver(base, half, synced) && !StoredOver(base + half + 12 * 0x900, 0x1000, synced), "twelve stores of a block count for bytes beside all of them");
+    Require(!StoredAllSince_nid_no_patch(base + half, 12 * 0x900, synced), "the gaps between twelve stores count as stored");
+
+    const auto beforeExact = TrackerGeneration();
+    MarkWritten(base + 0x100, 0x200);
+    Require(StoredAllSince_nid_no_patch(base + 0x100, 0x200, synced), "scattered stores of a block hide another store's complete coverage");
+    const auto ranges = DriverStoredRanges_nid_no_patch(base, half, synced);
+    Require(ranges.has_value() && ranges->size() == 1 && ranges->front() == std::pair(base + 0x100, base + 0x300), "scattered stores of a block hide the exact range stored beside them");
+    Require(!StoredOver(base + half, half, beforeExact), "an older scattered store reads as made after a later store elsewhere");
+
+    const auto second = base + Block;
+    const auto between = MarkWritten(second + 0x1000, 0x100);
+    const auto beforeNewer = MarkWritten(second + 0x1400, 0x100);
+    MarkPossiblyWritten(second + 0x1200, 0x10);
+    for (const std::uint64_t at : {0x8000u, 0xa000u, 0xc000u, 0xe000u}) MarkWritten(second + at, 0x100);
+    Require(StoredOver(second + 0x1200, 0x10, beforeNewer), "two older stores joined around a newer one hide it");
+    Require(StoredOver(second + 0x1400, 0x100, between) && !StoredOver(second + 0x2000, 0x5000, synced), "two joined stores are forgotten or reach past their ends");
+
+    const auto third = base + 2 * Block;
+    std::vector<std::byte> original(2 * Block - half, std::byte{0x11});
+    auto current = original;
+    for (std::size_t run = 0; run < 12; ++run) std::fill_n(current.begin() + static_cast<std::ptrdiff_t>(run * 0x200), 0x40, std::byte{0x5a});
+    std::fill_n(current.begin() + static_cast<std::ptrdiff_t>(half - 0x100), 0x300, std::byte{0x6b});
+    const auto beforeChanged = TrackerGeneration();
+    WriteChanged(third + half, current, original);
+    for (std::uint64_t run = 0; run < 12; ++run) Require(StoredOver(third + half + run * 0x200, 0x40, beforeChanged), "a changed run of a write-back is forgotten");
+    Require(!StoredOver(third, half, beforeChanged), "a write-back of many changed runs counts for the bytes before them");
+    Require(!StoredAllSince_nid_no_patch(third + half, half, beforeChanged) && !StoredAllSince_nid_no_patch(third + half + 9 * 0x200, 0x200, beforeChanged), "the unchanged bytes between changed runs count as stored");
+    Require(StoredAllSince_nid_no_patch(base + 3 * Block, 0x200, beforeChanged), "a changed run that goes on in the next block lost its coverage there");
+    Require(!StoredOver(base + 3 * Block + 0x200, 0x1000, beforeChanged), "a changed run that goes on in the next block counts for bytes behind it");
 }
 
 void CheckOwnStore() {
@@ -4076,6 +4121,7 @@ int main(int argc, char** argv) {
         CheckScatteredChangedStores();
         CheckSharedBlockProofs();
         CheckRepeatedPossibleStores();
+        CheckScatteredStores();
         CheckOwnStore();
         CheckGpuWriteNotListed();
         CheckUnwatch();

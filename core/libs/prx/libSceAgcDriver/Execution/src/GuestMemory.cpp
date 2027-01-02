@@ -1926,7 +1926,6 @@ struct WriteTracker {
         std::uint64_t dropped = 0;
         std::array<DriverPiece, DriverPieceSlots> pieces{};
         std::uint64_t possibleWhole = 0;
-        std::uint64_t possibleDropped = 0;
         std::array<DriverPiece, DriverPieceSlots> possiblePieces{};
 
         bool covers(std::uint32_t begin, std::uint32_t end, std::uint64_t generation) const {
@@ -2139,29 +2138,53 @@ struct WriteTracker {
                 entry.whole = stampGeneration;
             } else {
                 entry.possibleWhole = stampGeneration;
-                entry.possibleDropped = 0;
                 entry.possiblePieces = {};
             }
             return;
         }
-        auto& pieces = complete ? entry.pieces : entry.possiblePieces;
-        auto& dropped = complete ? entry.dropped : entry.possibleDropped;
-        DriverPiece* contained = nullptr;
+        DriverPiece added{stampGeneration, from, to};
+        if (complete) {
+            if (placePiece(entry.pieces, added)) return;
+            std::swap(added, *std::ranges::min_element(entry.pieces, {}, &DriverPiece::generation));
+        }
+        if (!placePiece(entry.possiblePieces, added)) joinPiece(entry.possiblePieces, added);
+    }
+
+    static bool placePiece(std::array<DriverPiece, DriverPieceSlots>& pieces, const DriverPiece& added) {
+        DriverPiece* slot = nullptr;
         for (auto& piece : pieces) {
-            if (piece.generation == 0 || piece.begin < from || piece.end > to) continue;
-            if (contained == nullptr) contained = &piece;
-            else piece = {};
+            if (piece.generation != 0 && (piece.generation > added.generation || piece.begin < added.begin || piece.end > added.end)) continue;
+            piece = {};
+            if (slot == nullptr) slot = &piece;
         }
-        if (contained != nullptr) {
-            *contained = {stampGeneration, from, to};
-            return;
+        if (slot != nullptr) *slot = added;
+        return slot != nullptr;
+    }
+
+    static void joinPiece(std::array<DriverPiece, DriverPieceSlots>& pieces, const DriverPiece& added) {
+        std::array<DriverPiece, DriverPieceSlots + 1> all{};
+        std::ranges::copy(pieces, all.begin());
+        all.back() = added;
+        DriverPiece* left = nullptr;
+        DriverPiece* right = nullptr;
+        DriverPiece joined{};
+        auto fewest = std::numeric_limits<std::uint32_t>::max();
+        for (auto first = all.begin(); first != all.end(); ++first) {
+            for (auto second = std::next(first); second != all.end(); ++second) {
+                const DriverPiece span{std::max(first->generation, second->generation), std::min(first->begin, second->begin), std::max(first->end, second->end)};
+                const auto bytes = span.end - span.begin;
+                const auto current = (first->generation == span.generation ? first->end - first->begin : 0u) + (second->generation == span.generation ? second->end - second->begin : 0u);
+                const auto claimed = bytes - std::min(current, bytes);
+                if (claimed >= fewest) continue;
+                fewest = claimed;
+                left = &*first;
+                right = &*second;
+                joined = span;
+            }
         }
-        auto* oldest = &pieces.front();
-        for (auto& piece : pieces) {
-            if (piece.generation < oldest->generation) oldest = &piece;
-        }
-        dropped = std::max(dropped, oldest->generation);
-        *oldest = {stampGeneration, from, to};
+        *left = joined;
+        *right = all.back();
+        std::copy_n(all.begin(), pieces.size(), pieces.begin());
     }
 
     Leaf& leafFor(std::uint64_t block) {
@@ -2214,7 +2237,7 @@ struct WriteTracker {
             const auto found = ownWrites.find(begin / WriteBlockBytes);
             if (found == ownWrites.end() || found->second.forgotten != ForgetStamp(begin, WriteBlockBytes)) continue;
             const auto& pieces = found->second.pieces;
-            if (pieces.possibleWhole > since || pieces.possibleDropped > since) return true;
+            if (pieces.possibleWhole > since) return true;
             const auto from = std::max(address, begin) - begin;
             const auto to = std::min<std::uint64_t>(end, begin + WriteBlockBytes) - begin;
             if (std::ranges::any_of(pieces.possiblePieces, [&](const DriverPiece& piece) { return piece.generation > since && piece.begin < to && from < piece.end; })) return true;
@@ -2316,7 +2339,7 @@ struct WriteTracker {
                 continue;
             }
             const auto& entry = found->second;
-            if (entry.whole > generation || entry.dropped > generation || entry.possibleWhole > generation || entry.possibleDropped > generation) return true;
+            if (entry.whole > generation || entry.dropped > generation || entry.possibleWhole > generation) return true;
             for (const auto& piece : entry.pieces) {
                 if (piece.generation > generation && piece.begin < to && from < piece.end) return true;
             }
@@ -2351,7 +2374,7 @@ struct WriteTracker {
             const auto from = std::max(address, begin) - begin;
             const auto to = std::min<std::uint64_t>(end, begin + WriteBlockBytes) - begin;
             const auto& entry = found->second;
-            if (entry.whole > generation || entry.dropped > generation || entry.possibleWhole > generation || entry.possibleDropped > generation) return true;
+            if (entry.whole > generation || entry.dropped > generation || entry.possibleWhole > generation) return true;
             for (const auto& piece : entry.pieces) {
                 if (piece.generation > generation && piece.begin < to && from < piece.end) return true;
             }
@@ -4185,7 +4208,11 @@ private:
     std::size_t bytes;
 };
 
-using OwnStoreRange = std::pair<std::uint64_t, std::uint64_t>;
+struct OwnStoreRange {
+    std::uint64_t first = 0;
+    std::uint64_t second = 0;
+    bool complete = true;
+};
 using OwnStoreRanges = std::span<const OwnStoreRange>;
 
 std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, const std::function<OwnStoreRanges(std::span<std::byte>)>& store, bool complete = true, bool noted = true) {
@@ -4201,10 +4228,10 @@ std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, co
             if (range.second <= range.first) continue;
             if (noted) noteWriter(WriterSource::Gpu, range.first, static_cast<std::size_t>(range.second - range.first));
             for (auto block = tracker.blockOf(range.first); block <= tracker.blockOf(range.second - 1); ++block)
-                tracker.noteDriverStore(block, range.first, range.second, tracker.generation, complete);
+                tracker.noteDriverStore(block, range.first, range.second, tracker.generation, complete && range.complete);
             if (!tracker.watched || !tracker.covers(range.first, static_cast<std::size_t>(range.second - range.first))) {
                 tracker.noteUnstampedStore(range.first, range.second);
-                if (tracker.watched) tracker.stampWatchedPart(range.first, range.second, tracker.generation, complete);
+                if (tracker.watched) tracker.stampWatchedPart(range.first, range.second, tracker.generation, complete && range.complete);
                 watched = false;
                 continue;
             }
@@ -4485,7 +4512,7 @@ std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> DriverStored
             continue;
         }
         const auto& entry = found->second;
-        if (entry.dropped > generation || entry.possibleWhole > generation || entry.possibleDropped > generation) return std::nullopt;
+        if (entry.dropped > generation || entry.possibleWhole > generation) return std::nullopt;
         for (const auto& piece : entry.possiblePieces) {
             if (piece.generation > generation && piece.begin < to && from < piece.end) return std::nullopt;
         }
@@ -6154,7 +6181,12 @@ static void writeChanged(std::uint64_t address, std::span<const std::byte> curre
         std::size_t blockRuns = 0;
         const auto noteStored = [&](std::uint64_t begin, std::uint64_t end) {
             if (stored != nullptr) appendStored(*stored, begin, end);
-            if (!noted.empty() && (noted.back().second == begin || (begin < blockEnd && blockRuns > WriteTracker::DriverPieceSlots))) {
+            if (!noted.empty() && begin < blockEnd && blockRuns > WriteTracker::DriverPieceSlots) {
+                noted.back().complete = noted.back().complete && noted.back().second == begin;
+                noted.back().second = std::min(end, blockEnd);
+                if (end <= blockEnd) return;
+                begin = blockEnd;
+            } else if (!noted.empty() && noted.back().complete && noted.back().second == begin) {
                 noted.back().second = end;
                 return;
             }
@@ -6163,7 +6195,7 @@ static void writeChanged(std::uint64_t address, std::span<const std::byte> curre
                 blockRuns = 0;
             }
             ++blockRuns;
-            noted.emplace_back(begin, end);
+            noted.push_back({begin, end});
         };
         std::size_t at = 0;
 #if defined(__x86_64__) || defined(_M_X64)

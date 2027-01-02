@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## change [Driver-store pieces of a 64 KiB block]
+
+- [Driver-store pieces of a 64 KiB block](../../../core/libs/prx/libSceAgcDriver/Execution/src/GuestMemory.cpp) (libSceAgcDriver) keep four exact partial stores and four possible ones per block. A store that finds the exact ring taken moves the oldest exact piece to the possible ring, and a full possible ring joins the two pieces whose common range claims the fewest further bytes, with the newer generation of the two. The bytes between two joined stores then count as possibly stored: `StoredOver` answers true for them, `StoredAllSince` answers false for a moved piece, and `DriverStoredRanges` gives no ranges there. A storage image's results in such a gap are left to the CPU unless the bytes there still equal a copy the image kept (none above 1 MiB over a watched host import), and a native multisample depth clear whose HTILE store was moved refuses with "no complete tracked HTILE store" (DepthSurface.cpp). Keeping every partial store of a block is not implemented.
