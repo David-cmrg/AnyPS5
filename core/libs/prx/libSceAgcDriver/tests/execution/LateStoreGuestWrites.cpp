@@ -65,6 +65,9 @@ alignas(256) constexpr std::array<std::uint32_t, 8> WriteSliceCode{
 alignas(256) constexpr std::array<std::uint32_t, 8> LoadSecondSliceCode{
     0x7e000280u, 0x7e020280u, 0x7e040281u, 0xf0000128u, 0x00010300u, 0xe0702000u, 0x80000300u, 0xbf810000u,
 };
+alignas(256) constexpr std::array<std::uint32_t, 7> LoadCode{
+    0x7e000280u, 0x7e020280u, 0xf0000108u, 0x00010200u, 0xe0702000u, 0x80000200u, 0xbf810000u,
+};
 alignas(256) constexpr std::array<std::uint32_t, 6> CopyCode{
     0x7e000280u, 0xe0302000u, 0x80000100u, 0xe0702000u, 0x80010100u, 0xbf810000u,
 };
@@ -287,6 +290,41 @@ std::string CheckBothBlocksNamed(AgcDriver::VulkanDevice& device, CaseBlocks& bl
     return {};
 }
 
+std::string CheckBufferStoreBetweenParts(AgcDriver::VulkanDevice& device, CaseBlocks& blocks) {
+    const std::string name = "image read after a buffer store between two partial stores: ";
+    std::memset(blocks.reused.Data(), 0, RegionBytes);
+    std::memset(blocks.reference.Data(), ReusedByte, ReadBytes);
+    std::memset(blocks.output.Data(), 0, BlockBytes);
+    const auto array = blocks.reused.Address();
+    const auto slice = array + SurfaceBytes;
+    const auto output = blocks.output.Address();
+    const std::array<std::uint32_t, 4> buffer{static_cast<std::uint32_t>(output), static_cast<std::uint32_t>(output >> 32u) & 0xffffu, static_cast<std::uint32_t>(ReadBytes), RawBuffer};
+    auto arrayData = ImageData(array, Linear.tileMode, Type2DArray, 1u);
+    std::copy(buffer.begin(), buffer.end(), arrayData.begin());
+    auto sliceData = ImageData(slice, Linear.tileMode, Type2D, 0u);
+    std::copy(buffer.begin(), buffer.end(), sliceData.begin());
+    Dispatch(device, WriteSliceCode, arrayData);
+    device.WaitIdle();
+    StorageTexture::FlushPending(array, RegionBytes, nullptr, "test");
+    device.WaitIdle();
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        StoreImage(device, slice, Linear);
+        CopyBuffer(device, blocks.reference.Address(), slice);
+        if (StorageTexture::FindPending(slice, SurfaceBytes) == nullptr) return name + "the buffer store left no part of the image pending";
+        Dispatch(device, LoadSecondSliceCode, arrayData);
+        Dispatch(device, LoadCode, sliceData);
+    }
+    device.WaitIdle();
+    AgcDriver::GuestMemory::FlushGpuWrites(output, ReadBytes);
+    std::uint32_t texel = 0;
+    std::uint32_t wanted = 0;
+    std::memcpy(&texel, blocks.output.Data(), sizeof(texel));
+    std::memcpy(&wanted, blocks.reference.Data(), sizeof(wanted));
+    if (texel != wanted) return name + "the image read " + std::to_string(texel) + " instead of " + std::to_string(wanted);
+    return {};
+}
+
 std::size_t CheckRefreshes(AgcDriver::VulkanDevice& device, std::vector<std::unique_ptr<CaseBlocks>>& cases) {
     std::size_t failed = 0;
     StorageTexture::SetRefreshUnchangedHookForTest(&CountUnchangedRefresh);
@@ -421,6 +459,10 @@ std::size_t CheckRewrites(AgcDriver::VulkanDevice& device, std::vector<std::uniq
             ++failed;
             std::cerr << failure << "\n";
         }
+    }
+    if (const auto failure = CheckBufferStoreBetweenParts(device, *cases.emplace_back(std::make_unique<CaseBlocks>())); !failure.empty()) {
+        ++failed;
+        std::cerr << failure << "\n";
     }
     if (const auto failure = CheckArray(device, *cases.emplace_back(std::make_unique<CaseBlocks>())); !failure.empty()) {
         ++failed;
